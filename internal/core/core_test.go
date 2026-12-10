@@ -1,0 +1,134 @@
+package core
+
+import (
+	"context"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/adaex/wireguard-net/internal/config"
+	"github.com/adaex/wireguard-net/internal/sys"
+)
+
+func setupCoreFixture(t *testing.T, wgScript string) (config.Paths, string, string) {
+	t.Helper()
+	// macOS unix socket 路径上限 104 字节，使用短路径 /tmp 目录
+	dir, err := os.MkdirTemp("/tmp", "wgncore-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	confDir := filepath.Join(dir, "conf")
+	runDir := filepath.Join(dir, "run")
+	_ = os.MkdirAll(filepath.Join(confDir, "endpoints"), 0700)
+	_ = os.MkdirAll(runDir, 0755)
+
+	pub := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	peers := config.FormatPeers([]config.Peer{{Alias: "edge1", IP: "172.31.250.3", PubKey: pub}})
+	_ = os.WriteFile(filepath.Join(confDir, "peers.conf"), []byte(peers), 0600)
+	env := &config.Env{Role: "core", WGAddr: "172.31.250.1/24", WGRelayEndpoint: "203.0.113.10:13345"}
+	_ = os.WriteFile(filepath.Join(confDir, "env"), []byte(config.FormatEnv(env)), 0644)
+
+	// 创建真实的 unix domain socket 模拟活跃 utun9.sock
+	sockPath := filepath.Join(runDir, "utun9.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	_ = os.WriteFile(filepath.Join(runDir, "wg0.name"), []byte("utun9\n"), 0644)
+
+	logCalls := filepath.Join(dir, "wg-calls.log")
+	wgBin := filepath.Join(dir, "fake-wg")
+	if wgScript == "" {
+		wgScript = "#!/bin/sh\necho \"$@\" >> \"" + logCalls + "\"\n"
+	}
+	_ = os.WriteFile(wgBin, []byte(wgScript), 0755)
+
+	paths := config.Paths{
+		ConfDir: confDir,
+		RunDir:  runDir,
+		CoreLog: filepath.Join(dir, "core.log"),
+		WGBin:   wgBin,
+	}
+	return paths, pub, logCalls
+}
+
+func TestRunRegisterValidationAndThreeStepRebuild(t *testing.T) {
+	paths, pub, logCalls := setupCoreFixture(t, "")
+
+	// 非法参数拒绝
+	if rc := RunRegister(paths, []string{"-bad", "240e::1"}); rc != 2 {
+		t.Fatalf("expected rc=2 for bad alias, got %d", rc)
+	}
+	if rc := RunRegister(paths, []string{"edge1", "fd00::1"}); rc != 2 {
+		t.Fatalf("expected rc=2 for non-global ipv6, got %d", rc)
+	}
+	if rc := RunRegister(paths, []string{"unknown", "240e::1"}); rc != 2 {
+		t.Fatalf("expected rc=2 for unknown peer, got %d", rc)
+	}
+
+	// 公网 IPv6 直连注册 -> 验证三步调用顺序与落盘
+	if rc := RunRegister(paths, []string{"edge1", "240e:3b3::10", "51820"}); rc != 0 {
+		t.Fatalf("expected rc=0 for valid ipv6 register, got %d", rc)
+	}
+	callsRaw, _ := os.ReadFile(logCalls)
+	lines := strings.Split(strings.TrimSpace(string(callsRaw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 wg calls, got %d: %v", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], "remove") ||
+		!strings.Contains(lines[1], "endpoint [240e:3b3::10]:51820") ||
+		!strings.Contains(lines[2], "persistent-keepalive 25") {
+		t.Fatalf("unexpected three-step sequence: %v", lines)
+	}
+	epRaw, err := os.ReadFile(filepath.Join(paths.EndpointsDir(), "edge1"))
+	if err != nil || strings.TrimSpace(string(epRaw)) != "[240e:3b3::10]:51820" {
+		t.Fatalf("unexpected persisted endpoint: %q (%v)", string(epRaw), err)
+	}
+
+	// relay 模式注册
+	if rc := RunRegister(paths, []string{"edge1", "relay"}); rc != 0 {
+		t.Fatalf("expected rc=0 for relay register, got %d", rc)
+	}
+	epRaw, _ = os.ReadFile(filepath.Join(paths.EndpointsDir(), "edge1"))
+	if strings.TrimSpace(string(epRaw)) != "203.0.113.10:13345" {
+		t.Fatalf("unexpected relay endpoint: %q", string(epRaw))
+	}
+
+	// clear 模式
+	if rc := RunRegister(paths, []string{"edge1", "clear"}); rc != 0 {
+		t.Fatalf("expected rc=0 for clear, got %d", rc)
+	}
+	if _, err := os.Stat(filepath.Join(paths.EndpointsDir(), "edge1")); !os.IsNotExist(err) {
+		t.Fatalf("expected endpoint file removed after clear, err=%v", err)
+	}
+	_ = pub
+}
+
+func TestPruneStalePeers(t *testing.T) {
+	pub := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	wgScript := "#!/bin/sh\nif [ \"$1\" = \"show\" ]; then\n  printf '%s\\t1000\\n' '" + pub + "'\n  exit 0\nfi\nexit 0\n"
+	paths, _, _ := setupCoreFixture(t, wgScript)
+
+	epPath := filepath.Join(paths.EndpointsDir(), "edge1")
+	_ = os.WriteFile(epPath, []byte("203.0.113.10:13345\n"), 0600)
+	oldTime := time.Unix(1000, 0)
+	_ = os.Chtimes(epPath, oldTime, oldTime)
+
+	logger := sys.NewLogger("test", nil)
+	// 未到 3600s 不应清理
+	PruneStalePeers(context.Background(), paths, "utun9", 3600, 4000, logger)
+	if _, err := os.Stat(epPath); err != nil {
+		t.Fatalf("should not prune before idle timeout: %v", err)
+	}
+
+	// 超过 3600s 应清理
+	PruneStalePeers(context.Background(), paths, "utun9", 3600, 5000, logger)
+	if _, err := os.Stat(epPath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale endpoint pruned after timeout, err=%v", err)
+	}
+}

@@ -1,0 +1,806 @@
+package edge
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/adaex/wireguard-net/internal/config"
+	"github.com/adaex/wireguard-net/internal/sys"
+)
+
+// SignalRoute 描述一条到达 core 的 SSH 信令通道。
+type SignalRoute struct {
+	Hop     string
+	DstHost string
+	DstPort string
+}
+
+func (r SignalRoute) Label() string {
+	if r.DstHost == "127.0.0.1" && r.DstPort != "" {
+		return r.Hop + ":" + r.DstPort
+	}
+	return r.Hop
+}
+
+// UpOptions 控制 CmdUp 的运行模式（前台 CLI 或后台 watcher 进程内调用）。
+type UpOptions struct {
+	FromWatch bool
+	Version   string
+	Out       io.Writer
+	ErrOut    io.Writer
+}
+
+func (o *UpOptions) out() io.Writer {
+	if o.Out != nil {
+		return o.Out
+	}
+	return os.Stdout
+}
+
+func (o *UpOptions) errOut() io.Writer {
+	if o.ErrOut != nil {
+		return o.ErrOut
+	}
+	return os.Stderr
+}
+
+// BuildSignalRoutes 根据 edge 配置组装有序信令候选链。
+func BuildSignalRoutes(env *config.Env, preferred *SignalRoute) []SignalRoute {
+	var routes []SignalRoute
+	addUnique := func(r SignalRoute) {
+		for _, exist := range routes {
+			if exist == r {
+				return
+			}
+		}
+		routes = append(routes, r)
+	}
+	if preferred != nil && preferred.Hop != "" {
+		addUnique(*preferred)
+	}
+	if env.SignalHost != "" && env.SignalPort != "" && env.SignalPort != "none" {
+		addUnique(SignalRoute{
+			Hop:     env.SignalHost,
+			DstHost: "127.0.0.1",
+			DstPort: env.SignalPort,
+		})
+	}
+	if env.CoreLANIP != "" && env.SignalJumps != "" {
+		for _, jump := range strings.Fields(env.SignalJumps) {
+			addUnique(SignalRoute{
+				Hop:     jump,
+				DstHost: env.CoreLANIP,
+				DstPort: "22",
+			})
+		}
+	}
+	return routes
+}
+
+func sshCoreVia(ctx context.Context, env *config.Env, route SignalRoute, remoteCmd string, fast bool) (*sys.CmdResult, error) {
+	var sshOpts []string
+	if fast {
+		sshOpts = []string{
+			"-o", "IdentitiesOnly=yes",
+			"-o", "ConnectTimeout=2",
+			"-o", "ServerAliveInterval=2",
+			"-o", "ServerAliveCountMax=1",
+			"-o", "BatchMode=yes",
+			"-o", "ControlMaster=no",
+			"-o", "ControlPath=none",
+		}
+	} else {
+		sshOpts = []string{
+			"-o", "IdentitiesOnly=yes",
+			"-o", "ConnectTimeout=5",
+			"-o", "ServerAliveInterval=5",
+			"-o", "ServerAliveCountMax=2",
+			"-o", "BatchMode=yes",
+			"-o", "ControlMaster=no",
+			"-o", "ControlPath=none",
+		}
+	}
+	proxyCmd := fmt.Sprintf("/usr/bin/ssh %s -W %s:%s %s", strings.Join(sshOpts, " "), route.DstHost, route.DstPort, route.Hop)
+	target := route.DstHost
+	if env.CoreUser != "" {
+		target = env.CoreUser + "@" + route.DstHost
+	}
+
+	args := append([]string{}, sshOpts...)
+	args = append(args,
+		"-o", "ProxyCommand="+proxyCmd,
+		"-p", route.DstPort,
+		"-o", "HostKeyAlias="+env.CoreSSHHost,
+		target,
+		remoteCmd,
+	)
+	cmdEnv := []string{
+		"SSH_ASKPASS_REQUIRE=force",
+		"SSH_ASKPASS=/usr/bin/false",
+	}
+	return sys.RunCmd(ctx, cmdEnv, strings.NewReader(""), "/usr/bin/ssh", args...)
+}
+
+func signalCore(ctx context.Context, env *config.Env, remoteCmd string, fast bool, preferred *SignalRoute) (out string, used *SignalRoute, err error) {
+	routes := BuildSignalRoutes(env, preferred)
+	if len(routes) == 0 {
+		return "", nil, fmt.Errorf("未配置可用信令路由")
+	}
+	for _, r := range routes {
+		res, runErr := sshCoreVia(ctx, env, r, remoteCmd, fast)
+		if fast {
+			return strings.TrimSpace(res.Stdout), &r, runErr
+		}
+		if runErr == nil {
+			rCopy := r
+			return strings.TrimSpace(res.Stdout), &rCopy, nil
+		}
+		if ctx.Err() != nil {
+			return "", nil, ctx.Err()
+		}
+		if res.ExitCode != 255 {
+			msg := strings.TrimSpace(res.Stderr)
+			if msg == "" {
+				msg = runErr.Error()
+			}
+			return "", nil, fmt.Errorf("%s", msg)
+		}
+	}
+	return "", nil, fmt.Errorf("全部信令通道不可达")
+}
+
+func buildRegisterRemoteCmd(env *config.Env, regArgs string) string {
+	cmd := fmt.Sprintf("/usr/bin/sudo -n %s %s", config.RegisterBin, regArgs)
+	if env.EdgeAddrDir != "" && config.IsValidRelDir(env.EdgeAddrDir) {
+		cmd += fmt.Sprintf(` && { /bin/rm -f "$HOME/%s/%s" 2>/dev/null || true; }`, env.EdgeAddrDir, env.EdgeAlias)
+	}
+	return cmd
+}
+
+func runEdgeCtl(ctx context.Context, paths config.Paths, fromWatch bool, action string) (string, error) {
+	args := []string{}
+	if fromWatch {
+		args = append(args, "-n")
+	}
+	args = append(args, paths.EdgeCtlBin, action)
+	res, err := sys.RunCmd(ctx, nil, nil, "/usr/bin/sudo", args...)
+	if err != nil {
+		msg := strings.TrimSpace(res.Stderr)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return strings.TrimSpace(res.Stdout), fmt.Errorf("%s", msg)
+	}
+	return strings.TrimSpace(res.Stdout), nil
+}
+
+// RenderWatcherPlist 生成 LaunchAgent local.wireguard-net-watcher.plist XML。
+func RenderWatcherPlist(watcherBin, logPath string) string {
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>%s</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>%s</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>StandardOutPath</key>
+    <string>%s</string>
+    <key>StandardErrorPath</key>
+    <string>%s</string>
+</dict>
+</plist>
+`, config.WatcherLabel, sys.XMLEscape(watcherBin), sys.XMLEscape(logPath), sys.XMLEscape(logPath))
+}
+
+func watcherDomain() string {
+	return fmt.Sprintf("gui/%d", os.Getuid())
+}
+
+// EnableWatcher 确保 local.wireguard-net-watcher 已按最新 plist 装载（仅 bootout + bootstrap）。
+func EnableWatcher(ctx context.Context, paths config.Paths) error {
+	if _, err := os.Stat(paths.WatcherBin); err != nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.WatcherLog), 0755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.WatcherPlist), 0755); err != nil {
+		return err
+	}
+
+	desired := RenderWatcherPlist(paths.WatcherBin, paths.WatcherLog)
+	changed := true
+	if cur, err := os.ReadFile(paths.WatcherPlist); err == nil && string(cur) == desired {
+		changed = false
+	} else {
+		if err := sys.WriteFileAtomic(paths.WatcherPlist, []byte(desired), 0644, -1, -1); err != nil {
+			return err
+		}
+	}
+
+	domain := watcherDomain()
+	target := domain + "/" + config.WatcherLabel
+	loaded := sys.LaunchdIsLoaded(ctx, target)
+	if !changed && loaded {
+		return nil
+	}
+
+	_ = os.MkdirAll(paths.StateDir, 0700)
+	_ = sys.WriteFileAtomic(filepath.Join(paths.StateDir, "last-up"), []byte(strconv.FormatInt(time.Now().Unix(), 10)+"\n"), 0600, -1, -1)
+
+	return sys.ReloadLaunchdService(ctx, domain, config.WatcherLabel, paths.WatcherPlist)
+}
+
+// DisableWatcher 卸载自愈守护并清理临时状态文件（保留 op.lock 避免破坏 flock inode 锚点）。
+func DisableWatcher(ctx context.Context, paths config.Paths) {
+	domain := watcherDomain()
+	sys.StopLaunchdService(ctx, domain+"/"+config.WatcherLabel)
+	_ = os.Remove(paths.WatcherPlist)
+	_ = os.Remove(filepath.Join(paths.StateDir, "direct-v6"))
+	_ = os.Remove(filepath.Join(paths.StateDir, "failed-direct-v6"))
+	_ = os.Remove(filepath.Join(paths.StateDir, "last-up"))
+}
+
+func recordTunnelState(stateDir, modeTag, v6 string) {
+	_ = os.MkdirAll(stateDir, 0700)
+	if modeTag == "direct" && v6 != "" {
+		_ = sys.WriteFileAtomic(filepath.Join(stateDir, "direct-v6"), []byte(v6+"\n"), 0600, -1, -1)
+		_ = os.Remove(filepath.Join(stateDir, "failed-direct-v6"))
+	} else if modeTag == "relay" {
+		_ = os.Remove(filepath.Join(stateDir, "direct-v6"))
+		if v6 != "" {
+			line := fmt.Sprintf("%d %s\n", time.Now().Unix(), v6)
+			_ = sys.WriteFileAtomic(filepath.Join(stateDir, "failed-direct-v6"), []byte(line), 0600, -1, -1)
+		} else {
+			_ = os.Remove(filepath.Join(stateDir, "failed-direct-v6"))
+		}
+	}
+	_ = sys.WriteFileAtomic(filepath.Join(stateDir, "last-up"), []byte(strconv.FormatInt(time.Now().Unix(), 10)+"\n"), 0600, -1, -1)
+}
+
+func hasTopSSHInclude(sshConfigPath string) bool {
+	f, err := os.Open(sshConfigPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.FieldsFunc(line, func(r rune) bool {
+			return r == ' ' || r == '\t' || r == '='
+		})
+		if len(fields) == 0 {
+			continue
+		}
+		kw := strings.ToLower(fields[0])
+		if kw == "host" || kw == "match" {
+			return false
+		}
+		if kw == "include" && strings.Contains(line, "wireguard-net.conf") {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadWGMode 从 ~/.ssh/wireguard-net.conf 读取当前模式标记（direct | relay）。
+func ReadWGMode(sshFrag string) string {
+	f, err := os.Open(sshFrag)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		switch line {
+		case "# wireguard-net-mode: direct":
+			return "direct"
+		case "# wireguard-net-mode: relay":
+			return "relay"
+		}
+	}
+	return ""
+}
+
+func extractWGTransfer(wgOut string) string {
+	for _, line := range strings.Split(wgOut, "\n") {
+		if idx := strings.Index(line, "transfer:"); idx >= 0 {
+			return strings.TrimSpace(line[idx+len("transfer:"):])
+		}
+	}
+	return ""
+}
+
+func wgTransferNote(ctx context.Context, paths config.Paths, fromWatch bool) string {
+	out, err := runEdgeCtl(ctx, paths, fromWatch, "status")
+	if err != nil {
+		return ""
+	}
+	if xfer := extractWGTransfer(out); xfer != "" {
+		return "（本地统计：" + xfer + "）"
+	}
+	return ""
+}
+
+func checkInstalledVersionDrift(ctx context.Context, paths config.Paths, curVer string, errOut io.Writer) {
+	if curVer == "" || curVer == "dev" {
+		return
+	}
+	if _, err := os.Stat(paths.InstalledBin); err != nil {
+		return
+	}
+	c, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	res, err := sys.RunCmd(c, nil, nil, paths.InstalledBin, "version")
+	if err != nil {
+		return
+	}
+	instVer := strings.TrimSpace(res.Stdout)
+	if instVer != "" && instVer != "dev" && instVer != curVer {
+		fmt.Fprintf(errOut, "提示：CLI 版本（%s）与系统已安装版本（%s）不一致，请运行 sudo wgn install edge 同步升级\n", curVer, instVer)
+	}
+}
+
+func fileExistsOrSymlink(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+// CmdUp 启动 edge 隧道并启用自愈守护（优先 IPv6 直连，失败切 UDP 盲中继）。
+func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
+	out := opts.out()
+	errOut := opts.errOut()
+
+	env, err := config.LoadEnv(paths.EnvFile())
+	if err != nil {
+		fmt.Fprintf(errOut, "错误：缺少 %s（请先执行 sudo wgn install edge）\n", paths.EnvFile())
+		return 1
+	}
+	if err := env.ValidateEdge(); err != nil {
+		fmt.Fprintf(errOut, "错误：%s 配置无效：%v\n", paths.EnvFile(), err)
+		return 1
+	}
+
+	if !opts.FromWatch {
+		checkInstalledVersionDrift(ctx, paths, opts.Version, errOut)
+	}
+
+	// 操作锁：后台自愈非阻塞，交互式 CLI 最多等 30 秒
+	lockTimeout := 30 * time.Second
+	if opts.FromWatch {
+		lockTimeout = 0
+	}
+	lock, err := sys.AcquireLock(filepath.Join(paths.StateDir, "op.lock"), lockTimeout)
+	if err != nil {
+		if opts.FromWatch {
+			fmt.Fprintf(errOut, "%s [wireguard-net] 已有另一 wireguard-net up 正在执行，后台自愈跳过\n", time.Now().Format("2006-01-02 15:04:05"))
+			return 0
+		}
+		fmt.Fprintf(errOut, "错误：已有另一 wireguard-net up 正在执行，获取操作锁超时\n")
+		return 1
+	}
+	defer lock.Release()
+
+	if !opts.FromWatch {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+	}
+
+	upOK := false
+	cleanupMode := "frag" // frag | drop | preserve
+	armWatch := false
+
+	defer func() {
+		if upOK {
+			return
+		}
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		switch cleanupMode {
+		case "drop":
+			_, _ = runEdgeCtl(cleanCtx, paths, opts.FromWatch, "down")
+			_ = os.Remove(paths.SSHFrag)
+		case "preserve":
+			if fileExistsOrSymlink(paths.SSHFrag) {
+				if _, ok := sys.PingCore(cleanCtx, env.CoreWGIP, 1); !ok {
+					_ = os.Remove(paths.SSHFrag)
+				}
+			}
+		default:
+			_ = os.Remove(paths.SSHFrag)
+		}
+		if armWatch && !opts.FromWatch && ctx.Err() == nil {
+			_ = EnableWatcher(cleanCtx, paths)
+		}
+	}()
+
+	// 1. 探测内核出站 IPv6
+	//    - 若命中 LAN_V6_PREFIX：判定处于同一内网，清残留隧道与 SSH 片段并退 3
+	//    - 若是其他非公网 IPv6（如普通家用 ULA）：不拦停，置空跳过直连改走盲中继
+	rawV6 := sys.DetectOutboundV6()
+	if rawV6 != "" && config.MatchLANV6Prefix(rawV6, env.LANV6Prefix) {
+		_, hasUtun := sys.ActiveUtun(paths.NameFile(), paths.RunDir)
+		hasFrag := fileExistsOrSymlink(paths.SSHFrag)
+		if hasUtun {
+			cleanupMode = "drop"
+		}
+		fmt.Fprintf(errOut, "错误：检测到内网 IPv6 地址（%s，命中 LAN_V6_PREFIX），已取消启动\n", rawV6)
+		if opts.FromWatch && (hasUtun || hasFrag) {
+			hint := env.LANNotifyHint
+			if hint == "" {
+				hint = fmt.Sprintf("检测到内网环境（%s），已清理残留隧道", rawV6)
+			}
+			sys.SendDesktopNotification("wireguard-net", hint)
+		}
+		return 3
+	}
+
+	v6 := ""
+	if rawV6 != "" && config.IsGlobalIPv6(rawV6) {
+		v6 = rawV6
+	}
+	armWatch = true
+
+	var modes []string
+	if v6 != "" {
+		modes = append(modes, "direct")
+	}
+	if env.WGRelayEndpoint != "" {
+		modes = append(modes, "relay")
+	}
+	if len(modes) == 0 {
+		fmt.Fprintln(errOut, "错误：当前网络无可用公网 IPv6（且未配置 WG_RELAY_ENDPOINT 盲中继）")
+		return 1
+	}
+
+	if _, ok := sys.ActiveUtun(paths.NameFile(), paths.RunDir); ok {
+		cleanupMode = "preserve"
+	}
+
+	// 2. 依次尝试直连 -> 盲中继
+	var lastRoute *SignalRoute
+	var modeUsed, modeTag, rtt string
+
+	for idx, mode := range modes {
+		if ctx.Err() != nil {
+			armWatch = false
+			return 130
+		}
+		isLast := idx == len(modes)-1
+		var ctlCmd, regArgs, epDesc, label string
+		if mode == "direct" {
+			ctlCmd = "up"
+			regArgs = fmt.Sprintf("%s %s %d", env.EdgeAlias, v6, env.EdgeListenPort)
+			epDesc = fmt.Sprintf("[%s]:%d", v6, env.EdgeListenPort)
+			label = "直连"
+		} else {
+			ctlCmd = "up-relay"
+			regArgs = fmt.Sprintf("%s relay", env.EdgeAlias)
+			epDesc = fmt.Sprintf("relay (%s)", env.WGRelayEndpoint)
+			label = "中继"
+		}
+
+		ctlOut, err := runEdgeCtl(ctx, paths, opts.FromWatch, ctlCmd)
+		if err != nil {
+			fmt.Fprintf(errOut, "错误：本地接口操作失败：%v\n", err)
+			return 1
+		}
+		fields := strings.Fields(ctlOut)
+		if len(fields) < 2 || fields[1] != "existing" {
+			cleanupMode = "drop"
+		}
+
+		fmt.Fprintf(out, "本地接口：%s\n", ctlOut)
+		fmt.Fprintf(out, "上报端点：%s -> %s\n", env.EdgeAlias, epDesc)
+
+		remoteCmd := buildRegisterRemoteCmd(env, regArgs)
+		regOut, usedRoute, err := signalCore(ctx, env, remoteCmd, false, lastRoute)
+		if err != nil {
+			fmt.Fprintf(errOut, "错误：向 %s 上报%s端点失败：%v\n", env.CoreSSHHost, label, err)
+			return 1
+		}
+		lastRoute = usedRoute
+		// 对端 peer 已重建，旧会话失效；后续任何异常均清理接口与片段
+		cleanupMode = "drop"
+		printCoreReply(out, regOut, usedRoute)
+
+		if mode == "direct" {
+			if probeRTT, ok, fatal := probeDirect(ctx, env, regArgs, isLast, &lastRoute, out, errOut); ok {
+				rtt = probeRTT
+				modeUsed = label
+				modeTag = mode
+				break
+			} else if fatal {
+				return 1
+			}
+		} else {
+			if probeRTT, ok := sys.PingCore(ctx, env.CoreWGIP, 5); ok {
+				rtt = probeRTT
+				modeUsed = label
+				modeTag = mode
+				break
+			}
+		}
+
+		if !isLast {
+			fmt.Fprintf(errOut, "提示：直连未收到 %s 回包%s，自动切换盲中继（%s）...\n", env.CoreWGIP, wgTransferNote(ctx, paths, opts.FromWatch), env.WGRelayEndpoint)
+		}
+	}
+
+	if modeUsed == "" {
+		fmt.Fprintf(errOut, "警告：端点已上报，但未收到 %s 回包%s；已关闭本地接口并撤回 %s\n",
+			env.CoreWGIP, wgTransferNote(ctx, paths, opts.FromWatch), paths.SSHFrag)
+		return 1
+	}
+
+	// 3. 隧道确认连通后，原子写入静态 SSH 片段
+	fragContent := fmt.Sprintf(`# 由 wireguard-net up 生成，wireguard-net down 删除
+# wireguard-net-mode: %s
+Host %s
+    HostName %s
+    Port 22
+    ProxyJump none
+    HostKeyAlias %s
+`, modeTag, env.CoreSSHHost, env.CoreWGIP, env.CoreSSHHost)
+
+	if err := os.MkdirAll(filepath.Dir(paths.SSHFrag), 0700); err != nil {
+		fmt.Fprintf(errOut, "错误：创建 SSH 目录失败：%v\n", err)
+		return 1
+	}
+	if err := sys.WriteFileAtomic(paths.SSHFrag, []byte(fragContent), 0600, -1, -1); err != nil {
+		fmt.Fprintf(errOut, "错误：写入 %s 失败：%v\n", paths.SSHFrag, err)
+		return 1
+	}
+	upOK = true
+
+	recordTunnelState(paths.StateDir, modeTag, v6)
+	if !opts.FromWatch {
+		if err := EnableWatcher(ctx, paths); err != nil {
+			fmt.Fprintf(errOut, "警告：自愈守护 %s 启动失败：%v（隧道本身已就绪）\n", config.WatcherLabel, err)
+		}
+		if !hasTopSSHInclude(paths.SSHConfig) {
+			fmt.Fprintf(errOut, "提醒：~/.ssh/config 顶部尚未在所有 Host/Match 块之前包含 Include ~/.ssh/wireguard-net.conf\n")
+		}
+	}
+
+	fmt.Fprintf(out, "✓ wireguard-net 已就绪：%s -> %s（%s，%s）\n", env.CoreSSHHost, env.CoreWGIP, modeUsed, rtt)
+	return 0
+}
+
+func printCoreReply(out io.Writer, regOut string, route *SignalRoute) {
+	if route != nil && route.Hop != "" {
+		fmt.Fprintf(out, "对端响应（经 %s）：%s\n", route.Label(), regOut)
+	} else {
+		fmt.Fprintf(out, "对端响应：%s\n", regOut)
+	}
+}
+
+func probeDirect(ctx context.Context, env *config.Env, regArgs string, isLast bool, lastRoute **SignalRoute, out, errOut io.Writer) (rtt string, ok bool, fatal bool) {
+	if r, pass := sys.PingCore(ctx, env.CoreWGIP, 1); pass {
+		return r, true, false
+	}
+	retryWait := 1
+	if isLast {
+		retryWait = 3
+	}
+	fmt.Fprintf(errOut, "提示：直连首轮 1 秒未收到 %s 回包，补发一次端点注册重试...\n", env.CoreWGIP)
+	regOK := false
+	remoteCmd := buildRegisterRemoteCmd(env, regArgs)
+	if regOut, used, err := signalCore(ctx, env, remoteCmd, false, *lastRoute); err == nil {
+		regOK = true
+		*lastRoute = used
+		printCoreReply(out, regOut, used)
+	} else {
+		fmt.Fprintf(errOut, "警告：直连补发上报失败，继续等待首轮握手回包（%d 秒）...\n", retryWait)
+	}
+	if r, pass := sys.PingCore(ctx, env.CoreWGIP, retryWait); pass {
+		return r, true, false
+	}
+	if !regOK && !isLast {
+		fmt.Fprintln(errOut, "错误：直连补发上报失败且隧道未通，信令链路异常，已取消切换中继")
+		return "", false, true
+	}
+	return "", false, false
+}
+
+// CmdDown 关闭 edge 隧道、停自愈守护并尽力清理对端保活。
+func CmdDown(ctx context.Context, paths config.Paths) int {
+	_, hasUtun := sys.ActiveUtun(paths.NameFile(), paths.RunDir)
+	needClear := hasUtun ||
+		fileExistsOrSymlink(paths.SSHFrag) ||
+		fileExistsOrSymlink(paths.WatcherPlist) ||
+		sys.LaunchdIsLoaded(ctx, watcherDomain()+"/"+config.WatcherLabel)
+
+	// 先停自愈守护避免关闭期间后台反写状态
+	DisableWatcher(ctx, paths)
+	_ = os.Remove(paths.SSHFrag)
+
+	ctlOut, err := runEdgeCtl(ctx, paths, false, "down")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "错误：关闭本地接口失败：%v\n", err)
+		return 1
+	}
+
+	if needClear {
+		if env, err := config.LoadEnv(paths.EnvFile()); err == nil && env.ValidateEdge() == nil {
+			if sys.HasDefaultV4(ctx) || func() bool { _, ok := sys.DefaultV6Iface(ctx); return ok }() {
+				fastCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				remoteCmd := fmt.Sprintf("/usr/bin/sudo -n %s %s clear", config.RegisterBin, env.EdgeAlias)
+				_, _, _ = signalCore(fastCtx, env, remoteCmd, true, nil)
+				cancel()
+			}
+		}
+	}
+
+	fmt.Printf("✓ wireguard-net 已关闭（%s），SSH 已回退 ~/.ssh/config 默认地址\n", ctlOut)
+	return 0
+}
+
+// CmdStatusCore 输出 core 侧运行状态。
+func CmdStatusCore(ctx context.Context, paths config.Paths) int {
+	env, _ := config.LoadEnv(paths.EnvFile())
+	fmt.Println("角色：core")
+	if sys.LaunchdIsLoaded(ctx, "system/"+config.CoreLabel) {
+		fmt.Printf("守护：%s 已加载\n", config.CoreLabel)
+	} else {
+		fmt.Printf("守护：%s 未加载\n", config.CoreLabel)
+	}
+
+	if env != nil && env.SocksPort > 0 {
+		addr := fmt.Sprintf("%s:%d", env.LocalIP(), env.SocksPort)
+		if checkTCPListening(addr) {
+			fmt.Printf("内网 SOCKS5：运行中（%s，由 core 降权托管）\n", addr)
+		} else {
+			fmt.Printf("内网 SOCKS5：未就绪（期望 %s）\n", addr)
+		}
+	}
+
+	iface, ok := sys.ActiveUtun(paths.NameFile(), paths.RunDir)
+	if !ok {
+		fmt.Println("接口：未运行")
+		return 0
+	}
+	fmt.Printf("接口：%s\n", iface)
+	if res, err := sys.RunCmd(ctx, nil, nil, "/sbin/ifconfig", iface); err == nil {
+		for _, line := range strings.Split(res.Stdout, "\n") {
+			if strings.Contains(line, "mtu") || strings.Contains(line, "inet ") {
+				fmt.Println(line)
+			}
+		}
+	}
+	if os.Geteuid() == 0 {
+		if res, err := sys.RunCmd(ctx, nil, nil, paths.WGBin, "show", iface); err == nil {
+			fmt.Print(res.Stdout)
+		}
+	} else {
+		fmt.Printf("提示：查看握手与流量详情请运行 sudo %s show %s\n", paths.WGBin, iface)
+	}
+	return 0
+}
+
+// CmdStatusEdge 输出 edge 侧运行状态。
+func CmdStatusEdge(ctx context.Context, paths config.Paths) int {
+	env, err := config.LoadEnv(paths.EnvFile())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "错误：缺少 %s（请先完成部署）\n", paths.EnvFile())
+		return 1
+	}
+	if err := env.ValidateEdge(); err != nil {
+		fmt.Fprintf(os.Stderr, "错误：%s 配置无效：%v\n", paths.EnvFile(), err)
+		return 1
+	}
+
+	fmt.Printf("角色：edge (%s)\n", env.EdgeAlias)
+
+	v6 := sys.DetectOutboundV6()
+	if v6 != "" {
+		note := ""
+		if config.MatchLANV6Prefix(v6, env.LANV6Prefix) {
+			note = "（命中内网前缀）"
+		} else if !config.IsGlobalIPv6(v6) {
+			note = "（非公网，跳过直连）"
+		}
+		fmt.Printf("当前出站 IPv6：%s%s\n", v6, note)
+	} else {
+		fmt.Println("当前出站 IPv6：无")
+	}
+
+	ifaceUp := false
+	wgOut := ""
+	if _, ok := sys.ActiveUtun(paths.NameFile(), paths.RunDir); ok {
+		if out, err := runEdgeCtl(ctx, paths, false, "status"); err == nil {
+			ifaceUp = true
+			wgOut = out
+		}
+	}
+
+	if ifaceUp {
+		if strings.Contains(wgOut, "persistent keepalive:") {
+			ep := env.WGRelayEndpoint
+			if ep == "" {
+				ep = "未配置"
+			}
+			fmt.Printf("隧道模式：盲中继（%s）\n", ep)
+		} else {
+			fmt.Println("隧道模式：IPv6 直连")
+		}
+	} else if env.WGRelayEndpoint != "" {
+		fmt.Printf("盲中继端点：%s\n", env.WGRelayEndpoint)
+	}
+
+	if fileExistsOrSymlink(paths.SSHFrag) {
+		fmt.Printf("SSH 路由：%s -> %s（%s）\n", env.CoreSSHHost, env.CoreWGIP, paths.SSHFrag)
+	} else {
+		fmt.Println("SSH 路由：未启用（走 ~/.ssh/config 默认地址）")
+	}
+
+	if sys.LaunchdIsLoaded(ctx, watcherDomain()+"/"+config.WatcherLabel) {
+		fmt.Printf("自愈守护：运行中（%s）\n", config.WatcherLabel)
+	} else if fileExistsOrSymlink(paths.WatcherPlist) {
+		fmt.Printf("自愈守护：已配置但未加载（%s）\n", config.WatcherLabel)
+	} else {
+		fmt.Println("自愈守护：已关闭")
+	}
+
+	if !ifaceUp {
+		fmt.Println("隧道状态：已关闭")
+		if fileExistsOrSymlink(paths.SSHFrag) {
+			fmt.Fprintf(os.Stderr, "警告：隧道已关闭但 %s 仍残留；请运行 wgn up 重连或 wgn down 清理\n", paths.SSHFrag)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Println("--- WireGuard ---")
+	fmt.Println(wgOut)
+	fmt.Println("--- 连通实测 ---")
+	if rtt, ok := sys.PingCore(ctx, env.CoreWGIP, 1); ok {
+		fmt.Printf("ping %s：通（%s）\n", env.CoreWGIP, rtt)
+		return 0
+	}
+	fmt.Printf("ping %s：超时（如刚换网，重跑 wgn up 刷新端点）\n", env.CoreWGIP)
+	return 1
+}
+
+func checkTCPListening(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}

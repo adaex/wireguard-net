@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Go tests
+        run: go test -v -race ./...
+      - name: Build binary
+        run: go build -o wireguard-net ./cmd/wireguard-net
+      - name: Test C blind relay
+        run: python3 relay/relay_test.py

@@ -1,0 +1,7 @@
+/wireguard-net
+/wgn
+/dist/
+*.test
+*.out
+.DS_Store
+relay/wireguard-net-relay
