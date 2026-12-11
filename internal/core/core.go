@@ -67,8 +67,8 @@ func Run(paths config.Paths) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	if err := os.MkdirAll(paths.RunDir, 0755); err != nil {
-		logger.Printf("创建运行目录失败（%s）：%v", paths.RunDir, err)
+	if err := sys.EnsureRunDirPerms(paths.RunDir, ""); err != nil {
+		logger.Printf("创建或修正运行目录权限失败（%s）：%v", paths.RunDir, err)
 		return 1
 	}
 	sys.TeardownUtun(context.Background(), paths.NameFile(), paths.RunDir, "")
@@ -144,7 +144,7 @@ func Run(paths config.Paths) int {
 		return 1
 	}
 
-	_ = os.Chmod(paths.NameFile(), 0644)
+	_ = sys.EnsureRunDirPerms(paths.RunDir, paths.NameFile())
 	logger.Printf("已分配接口：%s", iface)
 
 	localIP := env.LocalIP()

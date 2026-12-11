@@ -181,3 +181,25 @@ func TestLoggerLineWriter(t *testing.T) {
 		t.Fatalf("unexpected formatted lines: %+v", lines)
 	}
 }
+
+func TestEnsureRunDirPerms(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "wireguard")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	nameFile := filepath.Join(dir, "wg0.name")
+	if err := os.WriteFile(nameFile, []byte("utun6\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureRunDirPerms(dir, nameFile); err != nil {
+		t.Fatalf("EnsureRunDirPerms failed: %v", err)
+	}
+	stDir, err := os.Stat(dir)
+	if err != nil || stDir.Mode().Perm() != 0755 {
+		t.Fatalf("expected dir mode 0755, got %v (%v)", stDir.Mode().Perm(), err)
+	}
+	stName, err := os.Stat(nameFile)
+	if err != nil || stName.Mode().Perm() != 0644 {
+		t.Fatalf("expected wg0.name mode 0644, got %v (%v)", stName.Mode().Perm(), err)
+	}
+}
