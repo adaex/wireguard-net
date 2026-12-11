@@ -29,6 +29,9 @@ func AcquireLock(path string, timeout time.Duration) (*FileLock, error) {
 		if err == nil {
 			return &FileLock{f: f}, nil
 		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
 			_ = f.Close()
 			return nil, err

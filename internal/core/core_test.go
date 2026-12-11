@@ -132,3 +132,29 @@ func TestPruneStalePeers(t *testing.T) {
 		t.Fatalf("expected stale endpoint pruned after timeout, err=%v", err)
 	}
 }
+
+func TestPruneScheduleWallClockJump(t *testing.T) {
+	sched := newPruneSchedule(1000, 60, 60, 3600)
+
+	// 正常推进未到宽限
+	prune, jumped, _ := sched.step(1060)
+	if sched.lastWallUnix != 1060 || sched.nextPruneUnix != 4600 || prune || jumped {
+		t.Fatalf("unexpected normal tick: sched=%+v prune=%v jumped=%v", sched, prune, jumped)
+	}
+	// 宿主机休眠 2 小时（墙钟前进 7200s > 60+120s），必须重置宽限且不立即清理
+	prune, jumped, delta := sched.step(8260)
+	if sched.lastWallUnix != 8260 || sched.nextPruneUnix != 8260+3600 || prune || !jumped || delta != 7200 {
+		t.Fatalf("sleep wake must reset grace period: sched=%+v prune=%v jumped=%v delta=%d", sched, prune, jumped, delta)
+	}
+	// NTP 回调（delta < 0）同样重置宽限
+	prune, jumped, _ = sched.step(8000)
+	if sched.lastWallUnix != 8000 || sched.nextPruneUnix != 8000+3600 || prune || !jumped {
+		t.Fatalf("NTP step-back must reset grace period: sched=%+v prune=%v jumped=%v", sched, prune, jumped)
+	}
+	// 正常走满宽限后触发清理
+	sched.lastWallUnix = 11540
+	prune, jumped, _ = sched.step(11600)
+	if sched.lastWallUnix != 11600 || sched.nextPruneUnix != 11660 || !prune || jumped {
+		t.Fatalf("expected prune at deadline: sched=%+v prune=%v jumped=%v", sched, prune, jumped)
+	}
+}

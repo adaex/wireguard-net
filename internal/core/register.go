@@ -20,6 +20,11 @@ import (
 //   <alias> relay                 切预置 UDP 盲中继端点
 //   <alias> clear                 清端点与保活
 func RunRegister(paths config.Paths, args []string) int {
+	if err := sys.VerifyRootOwnedExecutables(paths.WGBin); err != nil {
+		fmt.Fprintf(os.Stderr, "错误：安全校验失败（%v）\n", err)
+		return 1
+	}
+
 	if len(args) < 2 || len(args) > 3 {
 		fmt.Fprintln(os.Stderr, "用法：wireguard-net-register <alias> <ipv6> [port] | <alias> relay | <alias> clear")
 		return 2
@@ -87,15 +92,7 @@ func RunRegister(paths config.Paths, args []string) int {
 	}
 
 	logEvent := func(format string, a ...any) {
-		if paths.CoreLog == "" {
-			return
-		}
-		w, err := sys.NewRotatingWriter(paths.CoreLog, sys.DefaultMaxLogBytes, 0644)
-		if err != nil {
-			return
-		}
-		defer w.Close()
-		sys.NewLogger("wireguard-net-register", w).Printf(format, a...)
+		_ = sys.AppendLogLine(paths.CoreLog, "wireguard-net-register", 0644, format, a...)
 	}
 
 	// 临界区屏蔽断连信号，防止删完 peer 来不及重建
@@ -131,11 +128,11 @@ func RunRegister(paths config.Paths, args []string) int {
 		oldEP = strings.TrimSpace(string(raw))
 	}
 
-	setPeerEndpoint := func(ep string) error {
-		if _, err := sys.RunCmd(ctx, nil, nil, paths.WGBin, "set", iface, "peer", peer.PubKey, "allowed-ips", peer.IP+"/32", "endpoint", ep); err != nil {
+	setPeerEndpoint := func(callCtx context.Context, ep string) error {
+		if _, err := sys.RunCmd(callCtx, nil, nil, paths.WGBin, "set", iface, "peer", peer.PubKey, "allowed-ips", peer.IP+"/32", "endpoint", ep); err != nil {
 			return err
 		}
-		_, err := sys.RunCmd(ctx, nil, nil, paths.WGBin, "set", iface, "peer", peer.PubKey, "persistent-keepalive", "25")
+		_, err := sys.RunCmd(callCtx, nil, nil, paths.WGBin, "set", iface, "peer", peer.PubKey, "persistent-keepalive", "25")
 		return err
 	}
 
@@ -148,11 +145,14 @@ func RunRegister(paths config.Paths, args []string) int {
 		fmt.Fprintf(os.Stderr, "错误：热更新接口 %s 端点失败\n", iface)
 		return 1
 	}
-	if err := setPeerEndpoint(endpoint); err != nil {
-		_, _ = sys.RunCmd(ctx, nil, nil, paths.WGBin, "set", iface, "peer", peer.PubKey, "remove")
-		if oldEP == "" || setPeerEndpoint(oldEP) != nil {
-			_ = sys.ResetStaticPeer(ctx, paths.WGBin, iface, peer.PubKey, peer.IP)
+	if err := setPeerEndpoint(ctx, endpoint); err != nil {
+		// 使用独立未过期上下文执行回滚，防止超时场景下 peer 从运行接口永久消失
+		rbCtx, rbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = sys.RunCmd(rbCtx, nil, nil, paths.WGBin, "set", iface, "peer", peer.PubKey, "remove")
+		if oldEP == "" || setPeerEndpoint(rbCtx, oldEP) != nil {
+			_ = sys.ResetStaticPeer(rbCtx, paths.WGBin, iface, peer.PubKey, peer.IP)
 		}
+		rbCancel()
 		logEvent("失败：%s -> %s (%s，已回滚)", alias, epLabel, iface)
 		fmt.Fprintf(os.Stderr, "错误：热更新接口 %s 端点失败\n", iface)
 		return 1
@@ -162,14 +162,12 @@ func RunRegister(paths config.Paths, args []string) int {
 		logEvent("失败：%s -> %s (%s，创建端点目录失败)", alias, epLabel, iface)
 		return 1
 	}
-	if oldEP != endpoint {
+	now := time.Now()
+	if oldEP != endpoint || os.Chtimes(epPath, now, now) != nil {
 		if err := sys.WriteFileAtomic(epPath, []byte(endpoint+"\n"), 0600, -1, -1); err != nil {
 			logEvent("失败：%s -> %s (%s，落盘端点失败)", alias, epLabel, iface)
 			return 1
 		}
-	} else {
-		now := time.Now()
-		_ = os.Chtimes(epPath, now, now)
 	}
 
 	logEvent("%s -> %s (%s)", alias, epLabel, iface)

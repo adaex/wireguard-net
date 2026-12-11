@@ -35,3 +35,25 @@ func TestRenderCoreWGConf(t *testing.T) {
 		t.Fatalf("unexpected live conf:\n%s", liveConf)
 	}
 }
+
+func TestRewriteEdgeWGConfAndRenderCorePlist(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{ConfDir: dir}
+	orig := RenderEdgeWGConf("AAAA=", 51820, "BBBB=", "172.31.250.1")
+	if err := os.WriteFile(paths.WGConf(), []byte(orig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rewriteEdgeWGConf(paths, &config.Env{CoreWGIP: "10.99.0.1", EdgeListenPort: 51820}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(paths.WGConf())
+	if !strings.Contains(string(got), "AllowedIPs = 10.99.0.1/32") || strings.Contains(string(got), "172.31.250.1/32") {
+		t.Fatalf("unexpected updated wg0.conf:\n%s", string(got))
+	}
+
+	plist := renderCorePlist(config.CoreBin, "/var/log/wireguard-net-core.log")
+	if !strings.Contains(plist, "/var/log/wireguard-net-core.launchd.log") ||
+		strings.Contains(plist, "<string>/var/log/wireguard-net-core.log</string>") {
+		t.Fatalf("expected separate launchd log path in plist:\n%s", plist)
+	}
+}

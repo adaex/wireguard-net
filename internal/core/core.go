@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -36,6 +37,11 @@ func Run(paths config.Paths) int {
 	logger := sys.NewLogger("wireguard-net-core", logOut)
 	if rot != nil {
 		logger = sys.NewLogger("wireguard-net-core", rot)
+	}
+
+	if err := sys.VerifyRootOwnedExecutables(paths.WGBin, paths.WGGOBin); err != nil {
+		logger.Printf("安全校验失败（拒绝以 root 执行非受管二进制）：%v", err)
+		return 1
 	}
 
 	env, err := config.LoadEnv(paths.EnvFile())
@@ -68,18 +74,24 @@ func Run(paths config.Paths) int {
 	sys.TeardownUtun(context.Background(), paths.NameFile(), paths.RunDir, "")
 
 	logger.Printf("启动 wireguard-go (addr=%s subnet=%s mtu=%d)", env.WGAddr, env.WGSubnet, env.WGMTU)
+	wgLog := logger.LineWriter("wireguard-go")
+	defer wgLog.Flush()
 	wgCmd := exec.Command(paths.WGGOBin, "-f", "utun")
 	wgCmd.Env = append(os.Environ(), "WG_TUN_NAME_FILE="+paths.NameFile())
-	wgCmd.Stdout = logger.Writer()
-	wgCmd.Stderr = logger.Writer()
+	wgCmd.Stdout = wgLog
+	wgCmd.Stderr = wgLog
 	if err := wgCmd.Start(); err != nil {
 		logger.Printf("启动 wireguard-go 失败：%v", err)
 		return 1
 	}
 
+	var wgExited atomic.Bool
 	wgDone := make(chan error, 1)
 	go func() {
-		wgDone <- wgCmd.Wait()
+		err := wgCmd.Wait()
+		wgExited.Store(true)
+		wgDone <- err
+		close(wgDone)
 	}()
 
 	var iface string
@@ -96,12 +108,14 @@ func Run(paths config.Paths) int {
 		defer cancel()
 		_, _ = sys.RunCmd(cleanCtx, nil, nil, "/sbin/route", "-q", "-n", "delete", "-inet", env.WGSubnet)
 		sys.TeardownUtun(cleanCtx, paths.NameFile(), paths.RunDir, iface)
-		if wgCmd.Process != nil {
+		if !wgExited.Load() && wgCmd.Process != nil {
 			_ = wgCmd.Process.Signal(syscall.SIGTERM)
 			select {
 			case <-wgDone:
 			case <-time.After(3 * time.Second):
-				_ = wgCmd.Process.Kill()
+				if !wgExited.Load() {
+					_ = wgCmd.Process.Kill()
+				}
 				<-wgDone
 			}
 		}
@@ -113,6 +127,7 @@ func Run(paths config.Paths) int {
 		select {
 		case err := <-wgDone:
 			logger.Printf("wireguard-go 提前退出：%v", err)
+			cleanup()
 			return 1
 		default:
 		}
@@ -172,28 +187,27 @@ func Run(paths config.Paths) int {
 	restoreEndpoints(ctx, paths, iface, logger)
 	lock.Release()
 
-	// 可选：在 utun 就绪后以 nobody 降权托管 microsocks（仅监听 WireGuard 本地 IP，绝不监听 0.0.0.0）
+	// 可选：在 utun 就绪后以 nobody 降权托管受管 microsocks（仅监听 WireGuard 本地 IP，绝不监听 0.0.0.0）
 	if env.SocksPort > 0 {
 		socksCtx, cancel := context.WithCancel(ctx)
 		socksCancel = cancel
 		socksWG.Add(1)
 		go func() {
 			defer socksWG.Done()
-			superviseMicrosocks(socksCtx, env, localIP, logger)
+			superviseMicrosocks(socksCtx, paths, env, localIP, logger)
 		}()
 	}
 
-	idleTimeout := time.Duration(env.IdleTimeout) * time.Second
-	if env.IdleTimeout < 0 {
-		idleTimeout = 0
+	idleSecs := int64(env.IdleTimeout)
+	if idleSecs < 0 {
+		idleSecs = 0
 	}
-	logger.Printf("就绪，进入前台保活（离线止损 %ds）", env.IdleTimeout)
+	logger.Printf("就绪，进入前台保活（离线止损 %ds）", idleSecs)
 
 	ticker := time.NewTicker(aliveInterval)
 	defer ticker.Stop()
 
-	lastWall := time.Now()
-	nextPrune := time.Now().Add(idleTimeout)
+	sched := newPruneSchedule(time.Now().Unix(), int64(aliveInterval.Seconds()), int64(pruneInterval.Seconds()), idleSecs)
 
 	for {
 		select {
@@ -206,27 +220,74 @@ func Run(paths config.Paths) int {
 			cleanup()
 			return 1
 		case now := <-ticker.C:
-			if idleTimeout <= 0 {
+			if idleSecs <= 0 {
 				continue
 			}
-			// 检测宿主机休眠唤醒或 NTP 回调造成的时钟跳跃，重置宽限至完整 idleTimeout
-			delta := now.Sub(lastWall)
-			if delta > aliveInterval+120*time.Second || delta < 0 {
-				nextPrune = now.Add(idleTimeout)
+			nowUnix := now.Unix()
+			shouldPrune, clockJumped, delta := sched.step(nowUnix)
+			if clockJumped {
+				logger.Printf("检测到系统休眠或时钟跳变（间隔 %ds），已重置离线止损宽限为 %ds", delta, idleSecs)
 			}
-			lastWall = now
-
-			if !now.Before(nextPrune) {
-				PruneStalePeers(ctx, paths, iface, int64(env.IdleTimeout), now.Unix(), logger)
-				nextPrune = now.Add(pruneInterval)
+			if shouldPrune {
+				PruneStalePeers(ctx, paths, iface, idleSecs, nowUnix, logger)
 			}
 		}
 	}
 }
 
+// pruneSchedule 使用纯墙钟秒数推进离线止损调度；
+// 检测到宿主机休眠唤醒（墙钟正向跳跃 > aliveSecs+120s）或 NTP 回调（< 0）时，重置宽限至完整 idleSecs。
+type pruneSchedule struct {
+	lastWallUnix  int64
+	nextPruneUnix int64
+	aliveSecs     int64
+	pruneSecs     int64
+	idleSecs      int64
+}
+
+func newPruneSchedule(nowUnix, aliveSecs, pruneSecs, idleSecs int64) pruneSchedule {
+	return pruneSchedule{
+		lastWallUnix:  nowUnix,
+		nextPruneUnix: nowUnix + idleSecs,
+		aliveSecs:     aliveSecs,
+		pruneSecs:     pruneSecs,
+		idleSecs:      idleSecs,
+	}
+}
+
+func (s *pruneSchedule) step(nowUnix int64) (shouldPrune, clockJumped bool, delta int64) {
+	delta = nowUnix - s.lastWallUnix
+	s.lastWallUnix = nowUnix
+	if delta > s.aliveSecs+120 || delta < 0 {
+		s.nextPruneUnix = nowUnix + s.idleSecs
+		return false, true, delta
+	}
+	if nowUnix >= s.nextPruneUnix {
+		s.nextPruneUnix = nowUnix + s.pruneSecs
+		return true, false, delta
+	}
+	return false, false, delta
+}
+
+func loadPeersByAlias(peersFile string) map[string]config.Peer {
+	peers, err := config.LoadPeers(peersFile)
+	if err != nil {
+		return nil
+	}
+	byAlias := make(map[string]config.Peer, len(peers))
+	for _, p := range peers {
+		byAlias[p.Alias] = p
+	}
+	return byAlias
+}
+
 func restoreEndpoints(ctx context.Context, paths config.Paths, iface string, logger *sys.Logger) {
 	entries, err := os.ReadDir(paths.EndpointsDir())
-	if err != nil {
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	byAlias := loadPeersByAlias(paths.PeersFile())
+	if len(byAlias) == 0 {
 		return
 	}
 	for _, entry := range entries {
@@ -237,16 +298,16 @@ func restoreEndpoints(ctx context.Context, paths config.Paths, iface string, log
 		if !config.IsValidAlias(alias) {
 			continue
 		}
+		peer, ok := byAlias[alias]
+		if !ok || !config.IsValidPubKey(peer.PubKey) {
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(paths.EndpointsDir(), alias))
 		if err != nil {
 			continue
 		}
 		ep := strings.TrimSpace(string(data))
 		if ep == "" {
-			continue
-		}
-		peer, err := config.LookupPeer(paths.PeersFile(), alias)
-		if err != nil || !config.IsValidPubKey(peer.PubKey) {
 			continue
 		}
 		if _, err := sys.RunCmd(ctx, nil, nil, paths.WGBin, "set", iface, "peer", peer.PubKey, "endpoint", ep, "persistent-keepalive", "25"); err == nil {
@@ -266,67 +327,80 @@ func PruneStalePeers(ctx context.Context, paths config.Paths, iface string, idle
 	if err != nil || len(entries) == 0 {
 		return
 	}
-	var aliases []string
+	// 无锁快路径：先按文件 mtime 筛选过期候选，全部处于宽限期内则零锁零子进程直接返回
+	var candidates []string
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || !config.IsValidAlias(entry.Name()) {
 			continue
 		}
-		if config.IsValidAlias(entry.Name()) {
-			aliases = append(aliases, entry.Name())
+		info, err := entry.Info()
+		if err != nil || now-info.ModTime().Unix() < idleSecs {
+			continue
 		}
+		candidates = append(candidates, entry.Name())
 	}
-	if len(aliases) == 0 {
+	if len(candidates) == 0 {
 		return
 	}
 
 	lock, err := sys.AcquireLock(paths.CoreLockFile(), 2*time.Second)
 	if err != nil {
+		logger.Printf("离线止损巡检跳过：获取状态锁超时（%v）", err)
 		return
 	}
 	defer lock.Release()
 
 	res, err := sys.RunCmd(ctx, nil, nil, paths.WGBin, "show", iface, "latest-handshakes")
 	if err != nil {
+		logger.Printf("离线止损巡检跳过：读取握手状态失败（%v）", err)
+		return
+	}
+	byAlias := loadPeersByAlias(paths.PeersFile())
+	if len(byAlias) == 0 {
 		return
 	}
 
-	for _, alias := range aliases {
+	for _, alias := range candidates {
 		epPath := filepath.Join(paths.EndpointsDir(), alias)
 		st, err := os.Stat(epPath)
-		if err != nil {
+		if err != nil || now-st.ModTime().Unix() < idleSecs {
 			continue
 		}
-		peer, err := config.LookupPeer(paths.PeersFile(), alias)
-		if err != nil || !config.IsValidIPv4(peer.IP) || !config.IsValidPubKey(peer.PubKey) {
+		peer, ok := byAlias[alias]
+		if !ok || !config.IsValidIPv4(peer.IP) || !config.IsValidPubKey(peer.PubKey) {
 			continue
 		}
 		if sys.HasRecentHandshake(res.Stdout, peer.PubKey, now, idleSecs) {
 			continue
 		}
-		if now-st.ModTime().Unix() < idleSecs {
-			continue
-		}
 		if err := sys.ResetStaticPeer(ctx, paths.WGBin, iface, peer.PubKey, peer.IP); err == nil {
 			_ = os.Remove(epPath)
 			logger.Printf("对端离线超过 %d 秒，已暂停保活并清理端点：%s", idleSecs, alias)
+		} else {
+			logger.Printf("清理离线对端 %s 失败：%v", alias, err)
 		}
 	}
 }
 
-// superviseMicrosocks 以 nobody 降权看护 microsocks，严格仅绑定到 WireGuard 本地 IP。
-func superviseMicrosocks(ctx context.Context, env *config.Env, bindIP string, logger *sys.Logger) {
+// superviseMicrosocks 以 nobody 降权看护受管 microsocks，严格仅绑定到 WireGuard 本地 IP。
+func superviseMicrosocks(ctx context.Context, paths config.Paths, env *config.Env, bindIP string, logger *sys.Logger) {
 	// 安全护栏：绝不允许监听 0.0.0.0 或空地址
 	if bindIP == "" || bindIP == "0.0.0.0" || !config.IsValidIPv4(bindIP) || !config.IsValidPort(env.SocksPort) {
 		logger.Printf("跳过 microsocks：非法绑定地址 %q 或端口 %d", bindIP, env.SocksPort)
 		return
 	}
-	bin := config.FindMicrosocks(env.SocksBin)
+	// 与 wg / wireguard-go 对齐：运行期一律只执行受管副本（env.SocksBin 仅作为 install core 上游源）
+	bin := paths.MicrosocksBin
 	if bin == "" {
-		logger.Printf("警告：配置了 SOCKS_PORT=%d 但未找到 microsocks，已跳过启动", env.SocksPort)
+		logger.Printf("警告：配置了 SOCKS_PORT=%d 但未配置受管 microsocks 路径，已跳过启动", env.SocksPort)
 		return
 	}
-	if _, err := os.Stat(bin); err != nil {
-		logger.Printf("警告：microsocks 不可用（%s）：%v", bin, err)
+	if err := sys.VerifyRootOwnedExecutables(bin); err != nil {
+		logger.Printf("警告：拒绝执行非受管 microsocks（%v），请重新运行 sudo wgn install core", err)
+		return
+	}
+	if !config.IsExecutableFile(bin) {
+		logger.Printf("警告：受管 microsocks 不可用（%s），请运行 brew install microsocks && sudo wgn install core", bin)
 		return
 	}
 
@@ -338,6 +412,8 @@ func superviseMicrosocks(ctx context.Context, env *config.Env, bindIP string, lo
 
 	portStr := strconv.Itoa(env.SocksPort)
 	logger.Printf("托管 microsocks：%s -q -i %s -p %s (uid=%d)", bin, bindIP, portStr, cred.Uid)
+	socksLog := logger.LineWriter("microsocks")
+	defer socksLog.Flush()
 
 	for {
 		if ctx.Err() != nil {
@@ -348,8 +424,8 @@ func superviseMicrosocks(ctx context.Context, env *config.Env, bindIP string, lo
 			Credential: cred,
 			Setpgid:    true,
 		}
-		cmd.Stdout = logger.Writer()
-		cmd.Stderr = logger.Writer()
+		cmd.Stdout = socksLog
+		cmd.Stderr = socksLog
 
 		if err := cmd.Start(); err != nil {
 			logger.Printf("启动 microsocks 失败：%v（3 秒后重试）", err)

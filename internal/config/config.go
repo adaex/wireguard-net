@@ -25,11 +25,17 @@ const (
 	CodeSignID     = "local.wireguard-net"
 	CoreLabel      = "local.wireguard-net-core"
 	WatcherLabel   = "local.wireguard-net-watcher"
-	CorePlistPath  = "/Library/LaunchDaemons/" + CoreLabel + ".plist"
-	CoreLogPath    = "/var/log/wireguard-net-core.log"
-	SudoersPath    = "/etc/sudoers.d/wireguard-net"
-	DefaultWGBin   = "/opt/homebrew/bin/wg"
-	DefaultWGGOBin = "/opt/homebrew/bin/wireguard-go"
+	CorePlistPath   = "/Library/LaunchDaemons/" + CoreLabel + ".plist"
+	CoreLogPath          = "/var/log/wireguard-net-core.log"
+	SudoersPath          = "/etc/sudoers.d/wireguard-net"
+	ManagedWGBin         = LibexecDir + "/wg"
+	ManagedWGGOBin       = LibexecDir + "/wireguard-go"
+	ManagedMicrosocksBin = LibexecDir + "/microsocks"
+	WGCodeSignID         = CodeSignID + ".wg"
+	WGGOCodeSignID       = CodeSignID + ".wireguard-go"
+	MicrosocksCodeSignID = CodeSignID + ".microsocks"
+	DefaultWGBin         = "/opt/homebrew/bin/wg"
+	DefaultWGGOBin       = "/opt/homebrew/bin/wireguard-go"
 
 	DefaultCoreIP      = "172.31.250.1"
 	DefaultSubnet      = "172.31.250.0/24"
@@ -65,7 +71,7 @@ type Env struct {
 	WGRelayEndpoint string // IPv4:port
 	IdleTimeout     int    // core 离线止损秒数（默认 3600）
 	SocksPort       int    // core 可选 microsocks 监听端口（仅绑定 WG 本地 IP）
-	SocksBin        string // core 可选 microsocks 路径
+	SocksBin        string // core 可选自定义上游 microsocks 源路径（install core 复制至受管目录）
 	LANV6Prefix     string // edge 可选内网 IPv6 前缀列表（空格或逗号分隔）
 	LANNotifyHint   string // edge 命中内网前缀时桌面通知提示文案
 	EdgeAddrDir     string // edge 注册后可选清理 core 上 $HOME/<EdgeAddrDir>/<alias>
@@ -84,9 +90,10 @@ type Paths struct {
 	RunDir       string
 	CorePlist    string
 	CoreLog      string
-	WGBin        string
-	WGGOBin      string
-	EdgeCtlBin   string
+	WGBin         string
+	WGGOBin       string
+	MicrosocksBin string
+	EdgeCtlBin    string
 	WatcherBin   string
 	InstalledBin string
 	SSHFrag      string
@@ -96,54 +103,87 @@ type Paths struct {
 	WatcherLog   string
 }
 
-// DefaultPaths 返回生产环境默认路径集合。
+// DefaultPaths 返回固定系统路径集合（不接受环境变量覆写，杜绝路径劫持；单测直接构造 Paths 结构体）。
 func DefaultPaths() Paths {
 	home, _ := os.UserHomeDir()
 	return Paths{
-		ConfDir:      envOr("WGN_CONF_DIR", DefaultConfDir),
-		RunDir:       envOr("WGN_RUN_DIR", DefaultRunDir),
-		CorePlist:    envOr("WGN_CORE_PLIST", CorePlistPath),
-		CoreLog:      envOr("WGN_CORE_LOG", CoreLogPath),
-		WGBin:        envOr("WGN_WG_BIN", findBin(DefaultWGBin, "/usr/local/bin/wg")),
-		WGGOBin:      envOr("WGN_WG_GO_BIN", findBin(DefaultWGGOBin, "/usr/local/bin/wireguard-go")),
-		EdgeCtlBin:   envOr("WGN_EDGE_CTL_BIN", EdgeCtlBin),
-		WatcherBin:   envOr("WGN_WATCHER_BIN", WatcherBin),
-		InstalledBin: envOr("WGN_INSTALLED_BIN", InstalledBin),
-		SSHFrag:      envOr("WGN_SSH_FRAG", filepath.Join(home, ".ssh", "wireguard-net.conf")),
-		SSHConfig:    envOr("WGN_SSH_CONFIG", filepath.Join(home, ".ssh", "config")),
-		StateDir:     envOr("WGN_STATE_DIR", filepath.Join(home, ".local", "state", "wireguard-net")),
-		WatcherPlist: envOr("WGN_WATCHER_PLIST", filepath.Join(home, "Library", "LaunchAgents", WatcherLabel+".plist")),
-		WatcherLog:   envOr("WGN_WATCHER_LOG", filepath.Join(home, "Library", "Logs", "wireguard-net-watcher.log")),
+		ConfDir:      DefaultConfDir,
+		RunDir:       DefaultRunDir,
+		CorePlist:    CorePlistPath,
+		CoreLog:      CoreLogPath,
+		WGBin:         ManagedWGBin,
+		WGGOBin:       ManagedWGGOBin,
+		MicrosocksBin: ManagedMicrosocksBin,
+		EdgeCtlBin:    EdgeCtlBin,
+		WatcherBin:   WatcherBin,
+		InstalledBin: InstalledBin,
+		SSHFrag:      filepath.Join(home, ".ssh", "wireguard-net.conf"),
+		SSHConfig:    filepath.Join(home, ".ssh", "config"),
+		StateDir:     filepath.Join(home, ".local", "state", "wireguard-net"),
+		WatcherPlist: filepath.Join(home, "Library", "LaunchAgents", WatcherLabel+".plist"),
+		WatcherLog:   filepath.Join(home, "Library", "Logs", "wireguard-net-watcher.log"),
 	}
 }
 
-func envOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
+// FindUpstreamWGBin 查找宿主机安装的上游 wg 二进制（供 install 复制到 root 受管目录）。
+func FindUpstreamWGBin() string {
+	return findBin(DefaultWGBin, DefaultWGBin, "/usr/local/bin/wg")
+}
+
+// FindUpstreamWGGOBin 查找宿主机安装的上游 wireguard-go 二进制（供 install 复制到 root 受管目录）。
+func FindUpstreamWGGOBin() string {
+	return findBin(DefaultWGGOBin, DefaultWGGOBin, "/usr/local/bin/wireguard-go")
+}
+
+// IsExecutableFile 判断路径指向常规可执行文件（非目录且含执行权限）。
+func IsExecutableFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir() && st.Mode()&0111 != 0
+}
+
+// LaunchdLogPath 返回与进程内 RotatingWriter 分离的 launchd 启动捕获日志路径（幂等，统一落盘为 .launchd.log）。
+func LaunchdLogPath(logPath string) string {
+	if strings.HasSuffix(logPath, ".launchd.log") {
+		return logPath
+	}
+	return strings.TrimSuffix(logPath, ".log") + ".launchd.log"
+}
+
+func findBin(fallback string, candidates ...string) string {
+	for _, c := range candidates {
+		if IsExecutableFile(c) {
+			return c
+		}
 	}
 	return fallback
 }
 
-func findBin(candidates ...string) string {
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() && st.Mode()&0111 != 0 {
-			return c
-		}
-	}
-	return candidates[0]
-}
-
-// FindMicrosocks 查找可用的 microsocks 路径。
+// FindMicrosocks 查找可用的上游 microsocks 路径（供 install core 复制到 root 受管目录）。
 func FindMicrosocks(custom string) string {
 	if custom != "" {
 		return custom
 	}
-	for _, c := range []string{"/opt/homebrew/bin/microsocks", "/usr/local/bin/microsocks"} {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() && st.Mode()&0111 != 0 {
-			return c
+	return findBin("", "/opt/homebrew/bin/microsocks", "/usr/local/bin/microsocks")
+}
+
+// ReadWGConfValue 从 wg0.conf 读取指定键的值（按严格键名比对，兼容等号两侧空白）。
+func ReadWGConfValue(wgConfPath, key string) (string, error) {
+	f, err := os.Open(wgConfPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == key {
+			return strings.TrimSpace(v), nil
 		}
 	}
-	return ""
+	if err := sc.Err(); err != nil {
+		return "", err
+	}
+	return "", fmt.Errorf("未在 %s 中找到 %s", wgConfPath, key)
 }
 
 func (p Paths) EnvFile() string      { return filepath.Join(p.ConfDir, "env") }
@@ -152,8 +192,9 @@ func (p Paths) PeersFile() string    { return filepath.Join(p.ConfDir, "peers.co
 func (p Paths) EndpointsDir() string { return filepath.Join(p.ConfDir, "endpoints") }
 func (p Paths) PrivKeyFile() string  { return filepath.Join(p.ConfDir, "private.key") }
 func (p Paths) PubKeyFile() string   { return filepath.Join(p.ConfDir, "public.key") }
-func (p Paths) NameFile() string     { return filepath.Join(p.RunDir, "wg0.name") }
-func (p Paths) CoreLockFile() string { return filepath.Join(p.RunDir, "wireguard-net.lock") }
+func (p Paths) NameFile() string        { return filepath.Join(p.RunDir, "wg0.name") }
+func (p Paths) CoreLockFile() string    { return filepath.Join(p.RunDir, "wireguard-net.lock") }
+func (p Paths) EdgeCtlLockFile() string { return filepath.Join(p.RunDir, "edge-ctl.lock") }
 
 // 校验谓词
 
@@ -184,6 +225,15 @@ func IsValidIPv4(s string) bool {
 func IsValidCIDR4(s string) bool {
 	pfx, err := netip.ParsePrefix(s)
 	return err == nil && pfx.Addr().Is4()
+}
+
+// SubnetFromCIDR4 从节点 IPv4 CIDR（如 10.99.0.2/24）推导对应网络子网（10.99.0.0/24）。
+func SubnetFromCIDR4(s string) (string, error) {
+	pfx, err := netip.ParsePrefix(s)
+	if err != nil || !pfx.Addr().Is4() {
+		return "", fmt.Errorf("非法 IPv4 CIDR：%q", s)
+	}
+	return pfx.Masked().String(), nil
 }
 
 func IsValidIPv4Endpoint(s string) bool {
@@ -466,6 +516,9 @@ func (e *Env) ValidateEdge() error {
 	if !IsValidIPv4(e.CoreWGIP) {
 		return fmt.Errorf("CORE_WG_IP 非法：%q", e.CoreWGIP)
 	}
+	if e.LocalIP() == e.CoreWGIP {
+		return fmt.Errorf("WG_ADDR (%s) 不能与 CORE_WG_IP (%s) 相同", e.LocalIP(), e.CoreWGIP)
+	}
 	if !IsSafeIdent(e.CoreSSHHost) {
 		return fmt.Errorf("CORE_SSH_HOST 非法：%q", e.CoreSSHHost)
 	}
@@ -484,13 +537,11 @@ func (e *Env) ValidateEdge() error {
 	if e.WGRelayEndpoint != "" && !IsValidIPv4Endpoint(e.WGRelayEndpoint) {
 		return fmt.Errorf("WG_RELAY_ENDPOINT 非法：%q", e.WGRelayEndpoint)
 	}
-	if e.CoreLANIP != "" {
-		if !IsValidIPv4(e.CoreLANIP) {
-			return fmt.Errorf("CORE_LAN_IP 非法：%q", e.CoreLANIP)
-		}
-		if e.SignalJumps != "" && !IsValidSignalJumps(e.SignalJumps) {
-			return fmt.Errorf("SIGNAL_JUMPS 非法：%q", e.SignalJumps)
-		}
+	if e.SignalJumps != "" && !IsValidSignalJumps(e.SignalJumps) {
+		return fmt.Errorf("SIGNAL_JUMPS 非法：%q", e.SignalJumps)
+	}
+	if e.CoreLANIP != "" && !IsValidIPv4(e.CoreLANIP) {
+		return fmt.Errorf("CORE_LAN_IP 非法：%q", e.CoreLANIP)
 	}
 	if e.LANV6Prefix != "" && !IsValidLANV6Prefixes(e.LANV6Prefix) {
 		return fmt.Errorf("LAN_V6_PREFIX 非法：%q", e.LANV6Prefix)

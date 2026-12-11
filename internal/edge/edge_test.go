@@ -71,7 +71,9 @@ func TestIsUtunOnlyDetailAndCooldown(t *testing.T) {
 func TestRenderWatcherPlist(t *testing.T) {
 	xml := RenderWatcherPlist("/usr/local/libexec/wireguard-net/wireguard-net-watcher", "/Users/u/Library/Logs/wireguard-net-watcher.log")
 	if !strings.Contains(xml, "<string>local.wireguard-net-watcher</string>") ||
-		!strings.Contains(xml, "<string>/usr/local/libexec/wireguard-net/wireguard-net-watcher</string>") {
+		!strings.Contains(xml, "<string>/usr/local/libexec/wireguard-net/wireguard-net-watcher</string>") ||
+		!strings.Contains(xml, "<string>/Users/u/Library/Logs/wireguard-net-watcher.launchd.log</string>") ||
+		strings.Contains(xml, "<string>/Users/u/Library/Logs/wireguard-net-watcher.log</string>") {
 		t.Fatalf("unexpected plist:\n%s", xml)
 	}
 }

@@ -37,6 +37,7 @@ type Config struct {
 	NetworkDebounce time.Duration
 	StartupDelay    time.Duration
 	TaskTimeout     time.Duration
+	SleepWaitLimit  time.Duration
 }
 
 // DefaultConfig 返回经过实测调优的默认参数（wake 1s 极速恢复，network 3s 防抖，startup 1s）。
@@ -46,6 +47,7 @@ func DefaultConfig() Config {
 		NetworkDebounce: 3 * time.Second,
 		StartupDelay:    1 * time.Second,
 		TaskTimeout:     120 * time.Second,
+		SleepWaitLimit:  4 * time.Second,
 	}
 }
 
@@ -64,6 +66,7 @@ type Controller struct {
 	pendingReason Reason
 	pendingKeys   []string
 	debounceTimer *time.Timer
+	timerGen      uint64
 	running       bool
 	runCancel     context.CancelFunc
 	runDone       chan struct{}
@@ -81,6 +84,9 @@ func NewController(cfg Config, runner Runner, logger *sys.Logger) *Controller {
 	}
 	if cfg.TaskTimeout <= 0 {
 		cfg.TaskTimeout = 120 * time.Second
+	}
+	if cfg.SleepWaitLimit <= 0 {
+		cfg.SleepWaitLimit = 4 * time.Second
 	}
 	return &Controller{
 		cfg:    cfg,
@@ -124,19 +130,24 @@ func (c *Controller) armTimerLocked(d time.Duration) {
 	if c.debounceTimer != nil {
 		c.debounceTimer.Stop()
 	}
-	c.debounceTimer = time.AfterFunc(d, c.onDebounceFired)
+	c.timerGen++
+	gen := c.timerGen
+	c.debounceTimer = time.AfterFunc(d, func() {
+		c.onDebounceFired(gen)
+	})
 }
 
 func (c *Controller) disarmTimerLocked() {
+	c.timerGen++
 	if c.debounceTimer != nil {
 		c.debounceTimer.Stop()
 		c.debounceTimer = nil
 	}
 }
 
-func (c *Controller) onDebounceFired() {
+func (c *Controller) onDebounceFired(gen uint64) {
 	c.mu.Lock()
-	if c.closed || c.sleeping || c.running || c.pendingReason == ReasonNone {
+	if gen != c.timerGen || c.closed || c.sleeping || c.running || c.pendingReason == ReasonNone {
 		c.mu.Unlock()
 		return
 	}
@@ -161,9 +172,6 @@ func (c *Controller) onDebounceFired() {
 
 	go func() {
 		defer func() {
-			cancel()
-			close(done)
-
 			c.mu.Lock()
 			c.running = false
 			c.runCancel = nil
@@ -172,6 +180,9 @@ func (c *Controller) onDebounceFired() {
 				c.armTimerLocked(c.delayFor(c.pendingReason))
 			}
 			c.mu.Unlock()
+
+			cancel()
+			close(done)
 		}()
 
 		rc := c.runner(ctx, reason.String(), detail)
@@ -199,7 +210,11 @@ func (c *Controller) OnWillSleep() {
 		cancel()
 	}
 	if done != nil {
-		<-done
+		select {
+		case <-done:
+		case <-time.After(c.cfg.SleepWaitLimit):
+			c.logger.Printf("等待在途自愈退出超过 %v，提前放行系统休眠", c.cfg.SleepWaitLimit)
+		}
 	}
 }
 

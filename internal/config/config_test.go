@@ -101,6 +101,17 @@ func TestEnvRoundTrip(t *testing.T) {
 	if err := edgeEnv.ValidateEdge(); err != nil {
 		t.Fatalf("expected valid edge env: %v", err)
 	}
+	badSameIP := *edgeEnv
+	badSameIP.CoreWGIP = "172.31.250.3"
+	if err := badSameIP.ValidateEdge(); err == nil {
+		t.Fatal("expected error when CoreWGIP equals edge LocalIP")
+	}
+	badJumps := *edgeEnv
+	badJumps.CoreLANIP = ""
+	badJumps.SignalJumps = "jump;evil"
+	if err := badJumps.ValidateEdge(); err == nil {
+		t.Fatal("expected invalid SignalJumps rejected even without CoreLANIP")
+	}
 	if err := os.WriteFile(p, []byte(FormatEnv(edgeEnv)), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -130,5 +141,52 @@ func TestPeersLookup(t *testing.T) {
 	}
 	if _, err := LookupPeer(p, "missing"); !os.IsNotExist(err) {
 		t.Fatalf("expected ErrNotExist, got %v", err)
+	}
+}
+
+func TestDefaultPathsFixedAndSubnetFromCIDR4(t *testing.T) {
+	t.Setenv("WGN_WG_BIN", "/tmp/evil-wg")
+	t.Setenv("WGN_CONF_DIR", "/tmp/evil-conf")
+
+	p := DefaultPaths()
+	if p.WGBin != ManagedWGBin || p.WGGOBin != ManagedWGGOBin {
+		t.Fatalf("DefaultPaths must force managed bins, got %+v", p)
+	}
+	if p.ConfDir != DefaultConfDir || p.CoreLog != CoreLogPath {
+		t.Fatalf("DefaultPaths must stay fixed, got %+v", p)
+	}
+
+	sub, err := SubnetFromCIDR4("10.99.0.2/24")
+	if err != nil || sub != "10.99.0.0/24" {
+		t.Fatalf("unexpected subnet: %q (%v)", sub, err)
+	}
+	if _, err := SubnetFromCIDR4("bad"); err == nil {
+		t.Fatal("expected invalid cidr error")
+	}
+}
+
+func TestLaunchdLogPathIdempotentAndReadWGConfValue(t *testing.T) {
+	got := LaunchdLogPath("/var/log/wireguard-net-core.log")
+	if got != "/var/log/wireguard-net-core.launchd.log" {
+		t.Fatalf("unexpected launchd log path: %q", got)
+	}
+	if LaunchdLogPath(got) != got {
+		t.Fatalf("LaunchdLogPath must be idempotent, got %q", LaunchdLogPath(got))
+	}
+
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "wg0.conf")
+	body := "[Interface]\nPrivateKey = PRIV=\n\n[Peer]\nPublicKeyExtra = WRONG=\nPublicKey = PUB=\n"
+	if err := os.WriteFile(conf, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := ReadWGConfValue(conf, "PublicKey"); err != nil || v != "PUB=" {
+		t.Fatalf("expected exact PublicKey match PUB=, got %q (%v)", v, err)
+	}
+	if v, err := ReadWGConfValue(conf, "PrivateKey"); err != nil || v != "PRIV=" {
+		t.Fatalf("expected exact PrivateKey match PRIV=, got %q (%v)", v, err)
+	}
+	if _, err := ReadWGConfValue(conf, "Missing"); err == nil {
+		t.Fatal("expected error for missing key")
 	}
 }
