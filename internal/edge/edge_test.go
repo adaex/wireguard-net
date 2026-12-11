@@ -77,3 +77,24 @@ func TestRenderWatcherPlist(t *testing.T) {
 		t.Fatalf("unexpected plist:\n%s", xml)
 	}
 }
+
+func TestParseManagedMicrosocksPS(t *testing.T) {
+	bin := config.ManagedMicrosocksBin
+	sample := "" +
+		"root    1001 " + bin + " -q -i 172.31.250.1 -p 1090\n" +
+		"nobody  1002 /opt/homebrew/bin/microsocks -q -i 172.31.250.1 -p 1090\n" +
+		"nobody  1003 " + bin + " -q -i 172.31.250.10 -p 1090\n" +
+		"nobody  1004 " + bin + " -q -i 172.31.250.1 -p 10900\n" +
+		"nobody  57009 " + bin + " -q -i 172.31.250.1 -p 1090\n"
+
+	pid, user, ok := parseManagedMicrosocksPS(sample, bin, "172.31.250.1", 1090)
+	if !ok || pid != 57009 || user != "nobody" {
+		t.Fatalf("expected pid=57009 user=nobody, got ok=%v pid=%d user=%q", ok, pid, user)
+	}
+	if _, _, ok := parseManagedMicrosocksPS(sample, bin, "172.31.250.1", 1091); ok {
+		t.Fatal("must not match wrong port")
+	}
+	if _, _, ok := parseManagedMicrosocksPS("root 1001 "+bin+" -q -i 172.31.250.1 -p 1090\n", bin, "172.31.250.1", 1090); ok {
+		t.Fatal("must not match root-owned microsocks")
+	}
+}
