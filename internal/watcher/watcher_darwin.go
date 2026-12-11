@@ -100,13 +100,18 @@ func Run(paths config.Paths) int {
 		activeMu.Unlock()
 	}()
 
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
+	var stopOnce sync.Once
 	go func() {
-		sig := <-sigCh
-		logger.Printf("收到退出信号（%v），清理退出", sig)
-		ctrl.Stop()
-		C.wgn_stop_darwin_watcher()
+		for sig := range sigCh {
+			stopOnce.Do(func() {
+				logger.Printf("收到退出信号（%v），清理退出", sig)
+				ctrl.Stop()
+			})
+			C.wgn_stop_darwin_watcher()
+		}
 	}()
 
 	logger.Printf("已启动（wake=%dms, network=%dms）", cfg.WakeDebounce.Milliseconds(), cfg.NetworkDebounce.Milliseconds())

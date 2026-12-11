@@ -7,11 +7,10 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 
 	"github.com/adaex/wireguard-net/internal/config"
@@ -167,57 +166,31 @@ func buildRegisterRemoteCmd(env *config.Env, regArgs string) string {
 	return cmd
 }
 
-func runEdgeCtl(ctx context.Context, paths config.Paths, fromWatch bool, action string) (string, error) {
-	args := []string{}
-	if fromWatch {
-		args = append(args, "-n")
-	}
-	args = append(args, paths.EdgeCtlBin, action)
-	res, err := sys.RunCmd(ctx, nil, nil, "/usr/bin/sudo", args...)
+func runEdgeCtl(ctx context.Context, paths config.Paths, action string) (string, error) {
+	// 始终强制非交互 sudo -n，防止 sudoers 缺失时后台进程组挂起读密码导致无法取消
+	res, err := sys.RunCmd(ctx, nil, nil, "/usr/bin/sudo", "-n", paths.EdgeCtlBin, action)
 	if err != nil {
 		msg := strings.TrimSpace(res.Stderr)
 		if msg == "" {
 			msg = err.Error()
+		}
+		if strings.Contains(strings.ToLower(msg), "password") {
+			msg += "（免密 sudoers 缺失或失效，请重新运行 sudo wgn install edge）"
 		}
 		return strings.TrimSpace(res.Stdout), fmt.Errorf("%s", msg)
 	}
 	return strings.TrimSpace(res.Stdout), nil
 }
 
-// RenderWatcherPlist 生成 LaunchAgent local.wireguard-net-watcher.plist XML。
+// RenderWatcherPlist 生成 LaunchAgent local.wireguard-net-watcher.plist XML（自动派生独立 .launchd.log 路径）。
 func RenderWatcherPlist(watcherBin, logPath string) string {
-	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>%s</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>%s</string>
-    </array>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    </dict>
-    <key>LimitLoadToSessionType</key>
-    <string>Aqua</string>
-    <key>ProcessType</key>
-    <string>Standard</string>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>ThrottleInterval</key>
-    <integer>5</integer>
-    <key>StandardOutPath</key>
-    <string>%s</string>
-    <key>StandardErrorPath</key>
-    <string>%s</string>
-</dict>
-</plist>
-`, config.WatcherLabel, sys.XMLEscape(watcherBin), sys.XMLEscape(logPath), sys.XMLEscape(logPath))
+	return sys.RenderLaunchdPlist(sys.LaunchdPlistOptions{
+		Label:       config.WatcherLabel,
+		Program:     watcherBin,
+		LogPath:     config.LaunchdLogPath(logPath),
+		EnvPath:     "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+		SessionType: "Aqua",
+	})
 }
 
 func watcherDomain() string {
@@ -256,13 +229,16 @@ func EnableWatcher(ctx context.Context, paths config.Paths) error {
 	_ = os.MkdirAll(paths.StateDir, 0700)
 	_ = sys.WriteFileAtomic(filepath.Join(paths.StateDir, "last-up"), []byte(strconv.FormatInt(time.Now().Unix(), 10)+"\n"), 0600, -1, -1)
 
-	return sys.ReloadLaunchdService(ctx, domain, config.WatcherLabel, paths.WatcherPlist)
+	if !loaded {
+		return sys.BootstrapLaunchdService(ctx, domain, paths.WatcherPlist)
+	}
+	return sys.ReloadLoadedLaunchdService(ctx, domain, config.WatcherLabel, paths.WatcherPlist)
 }
 
-// DisableWatcher 卸载自愈守护并清理临时状态文件（保留 op.lock 避免破坏 flock inode 锚点）。
-func DisableWatcher(ctx context.Context, paths config.Paths) {
-	domain := watcherDomain()
-	sys.StopLaunchdService(ctx, domain+"/"+config.WatcherLabel)
+func disableWatcher(ctx context.Context, paths config.Paths, stopService bool) {
+	if stopService {
+		_ = sys.BootoutLoaded(ctx, watcherDomain()+"/"+config.WatcherLabel)
+	}
 	_ = os.Remove(paths.WatcherPlist)
 	_ = os.Remove(filepath.Join(paths.StateDir, "direct-v6"))
 	_ = os.Remove(filepath.Join(paths.StateDir, "failed-direct-v6"))
@@ -344,8 +320,8 @@ func extractWGTransfer(wgOut string) string {
 	return ""
 }
 
-func wgTransferNote(ctx context.Context, paths config.Paths, fromWatch bool) string {
-	out, err := runEdgeCtl(ctx, paths, fromWatch, "status")
+func wgTransferNote(ctx context.Context, paths config.Paths) string {
+	out, err := runEdgeCtl(ctx, paths, "status")
 	if err != nil {
 		return ""
 	}
@@ -355,22 +331,94 @@ func wgTransferNote(ctx context.Context, paths config.Paths, fromWatch bool) str
 	return ""
 }
 
-func checkInstalledVersionDrift(ctx context.Context, paths config.Paths, curVer string, errOut io.Writer) {
-	if curVer == "" || curVer == "dev" {
-		return
-	}
-	if _, err := os.Stat(paths.InstalledBin); err != nil {
-		return
+func firstVersionLine(ctx context.Context, bin string, arg string) string {
+	if !config.IsExecutableFile(bin) {
+		return ""
 	}
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	res, err := sys.RunCmd(c, nil, nil, paths.InstalledBin, "version")
+	res, err := sys.RunCmd(c, nil, nil, bin, arg)
 	if err != nil {
-		return
+		return ""
 	}
-	instVer := strings.TrimSpace(res.Stdout)
-	if instVer != "" && instVer != "dev" && instVer != curVer {
-		fmt.Fprintf(errOut, "提示：CLI 版本（%s）与系统已安装版本（%s）不一致，请运行 sudo wgn install edge 同步升级\n", curVer, instVer)
+	return strings.TrimSpace(strings.Split(res.Stdout, "\n")[0])
+}
+
+func isSameFile(a, b string) bool {
+	sa, err1 := os.Stat(a)
+	sb, err2 := os.Stat(b)
+	return err1 == nil && err2 == nil && os.SameFile(sa, sb)
+}
+
+func startInstalledDriftCheck(ctx context.Context, paths config.Paths, curVer, role string) func(io.Writer) {
+	if role != "core" && role != "edge" {
+		role = "edge"
+	}
+	type checkItem struct {
+		name      string
+		managed   string
+		upstream  string
+		upVersion string // 非空时直接用该值替代调用 upstream
+		arg       string
+		mv        string
+		uv        string
+	}
+	var items []checkItem
+	if curVer != "" && curVer != "dev" {
+		if exe, err := os.Executable(); err != nil || !isSameFile(exe, paths.InstalledBin) {
+			items = append(items, checkItem{name: "wgn", managed: paths.InstalledBin, upVersion: curVer, arg: "version"})
+		}
+	}
+	for _, pair := range [][3]string{
+		{"wg", paths.WGBin, config.FindUpstreamWGBin()},
+		{"wireguard-go", paths.WGGOBin, config.FindUpstreamWGGOBin()},
+	} {
+		if pair[1] != pair[2] && !isSameFile(pair[1], pair[2]) {
+			items = append(items, checkItem{name: pair[0], managed: pair[1], upstream: pair[2], arg: "--version"})
+		}
+	}
+	if len(items) == 0 {
+		return func(io.Writer) {}
+	}
+
+	var wg sync.WaitGroup
+	for i := range items {
+		it := &items[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			it.mv = firstVersionLine(ctx, it.managed, it.arg)
+		}()
+		if it.upVersion != "" {
+			it.uv = it.upVersion
+		} else {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				it.uv = firstVersionLine(ctx, it.upstream, it.arg)
+			}()
+		}
+	}
+
+	return func(errOut io.Writer) {
+		wg.Wait()
+		if ctx.Err() != nil {
+			return
+		}
+		var drifted []string
+		for _, it := range items {
+			if it.mv != "" && it.mv != "dev" && it.uv != "" && it.mv != it.uv {
+				if it.upVersion != "" {
+					drifted = append(drifted, fmt.Sprintf("%s(%s → %s)", it.name, it.mv, it.uv))
+				} else {
+					drifted = append(drifted, it.name)
+				}
+			}
+		}
+		if len(drifted) > 0 {
+			fmt.Fprintf(errOut, "提示：系统受管副本已落后于 Homebrew（%s），请运行 sudo wgn install %s 同步升级\n",
+				strings.Join(drifted, ", "), role)
+		}
 	}
 }
 
@@ -394,10 +442,6 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 		return 1
 	}
 
-	if !opts.FromWatch {
-		checkInstalledVersionDrift(ctx, paths, opts.Version, errOut)
-	}
-
 	// 操作锁：后台自愈非阻塞，交互式 CLI 最多等 30 秒
 	lockTimeout := 30 * time.Second
 	if opts.FromWatch {
@@ -406,19 +450,13 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 	lock, err := sys.AcquireLock(filepath.Join(paths.StateDir, "op.lock"), lockTimeout)
 	if err != nil {
 		if opts.FromWatch {
-			fmt.Fprintf(errOut, "%s [wireguard-net] 已有另一 wireguard-net up 正在执行，后台自愈跳过\n", time.Now().Format("2006-01-02 15:04:05"))
+			fmt.Fprintln(errOut, "已有另一 wireguard-net up 正在执行，后台自愈跳过")
 			return 0
 		}
 		fmt.Fprintf(errOut, "错误：已有另一 wireguard-net up 正在执行，获取操作锁超时\n")
 		return 1
 	}
 	defer lock.Release()
-
-	if !opts.FromWatch {
-		var stop context.CancelFunc
-		ctx, stop = signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
-		defer stop()
-	}
 
 	upOK := false
 	cleanupMode := "frag" // frag | drop | preserve
@@ -432,10 +470,10 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 		defer cancel()
 		switch cleanupMode {
 		case "drop":
-			_, _ = runEdgeCtl(cleanCtx, paths, opts.FromWatch, "down")
+			_, _ = runEdgeCtl(cleanCtx, paths, "down")
 			_ = os.Remove(paths.SSHFrag)
 		case "preserve":
-			if fileExistsOrSymlink(paths.SSHFrag) {
+			if ctx.Err() == nil && fileExistsOrSymlink(paths.SSHFrag) {
 				if _, ok := sys.PingCore(cleanCtx, env.CoreWGIP, 1); !ok {
 					_ = os.Remove(paths.SSHFrag)
 				}
@@ -487,6 +525,11 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 		return 1
 	}
 
+	if !opts.FromWatch {
+		flushDrift := startInstalledDriftCheck(ctx, paths, opts.Version, "edge")
+		defer flushDrift(errOut)
+	}
+
 	if _, ok := sys.ActiveUtun(paths.NameFile(), paths.RunDir); ok {
 		cleanupMode = "preserve"
 	}
@@ -497,7 +540,6 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 
 	for idx, mode := range modes {
 		if ctx.Err() != nil {
-			armWatch = false
 			return 130
 		}
 		isLast := idx == len(modes)-1
@@ -514,8 +556,11 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 			label = "中继"
 		}
 
-		ctlOut, err := runEdgeCtl(ctx, paths, opts.FromWatch, ctlCmd)
+		ctlOut, err := runEdgeCtl(ctx, paths, ctlCmd)
 		if err != nil {
+			if ctx.Err() != nil {
+				return 130
+			}
 			fmt.Fprintf(errOut, "错误：本地接口操作失败：%v\n", err)
 			return 1
 		}
@@ -530,6 +575,9 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 		remoteCmd := buildRegisterRemoteCmd(env, regArgs)
 		regOut, usedRoute, err := signalCore(ctx, env, remoteCmd, false, lastRoute)
 		if err != nil {
+			if ctx.Err() != nil {
+				return 130
+			}
 			fmt.Fprintf(errOut, "错误：向 %s 上报%s端点失败：%v\n", env.CoreSSHHost, label, err)
 			return 1
 		}
@@ -538,32 +586,34 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 		cleanupMode = "drop"
 		printCoreReply(out, regOut, usedRoute)
 
+		var probeRTT string
+		var ok, fatal bool
 		if mode == "direct" {
-			if probeRTT, ok, fatal := probeDirect(ctx, env, regArgs, isLast, &lastRoute, out, errOut); ok {
-				rtt = probeRTT
-				modeUsed = label
-				modeTag = mode
-				break
-			} else if fatal {
-				return 1
-			}
+			probeRTT, ok, fatal = probeDirect(ctx, env, regArgs, isLast, &lastRoute, out, errOut)
 		} else {
-			if probeRTT, ok := sys.PingCore(ctx, env.CoreWGIP, 5); ok {
-				rtt = probeRTT
-				modeUsed = label
-				modeTag = mode
-				break
-			}
+			probeRTT, ok = sys.PingCore(ctx, env.CoreWGIP, 5)
+		}
+		if ok {
+			rtt = probeRTT
+			modeUsed = label
+			modeTag = mode
+			break
+		}
+		if ctx.Err() != nil {
+			return 130
+		}
+		if fatal {
+			return 1
 		}
 
 		if !isLast {
-			fmt.Fprintf(errOut, "提示：直连未收到 %s 回包%s，自动切换盲中继（%s）...\n", env.CoreWGIP, wgTransferNote(ctx, paths, opts.FromWatch), env.WGRelayEndpoint)
+			fmt.Fprintf(errOut, "提示：直连未收到 %s 回包%s，自动切换盲中继（%s）...\n", env.CoreWGIP, wgTransferNote(ctx, paths), env.WGRelayEndpoint)
 		}
 	}
 
 	if modeUsed == "" {
 		fmt.Fprintf(errOut, "警告：端点已上报，但未收到 %s 回包%s；已关闭本地接口并撤回 %s\n",
-			env.CoreWGIP, wgTransferNote(ctx, paths, opts.FromWatch), paths.SSHFrag)
+			env.CoreWGIP, wgTransferNote(ctx, paths), paths.SSHFrag)
 		return 1
 	}
 
@@ -613,6 +663,9 @@ func probeDirect(ctx context.Context, env *config.Env, regArgs string, isLast bo
 	if r, pass := sys.PingCore(ctx, env.CoreWGIP, 1); pass {
 		return r, true, false
 	}
+	if ctx.Err() != nil {
+		return "", false, false
+	}
 	retryWait := 1
 	if isLast {
 		retryWait = 3
@@ -624,11 +677,16 @@ func probeDirect(ctx context.Context, env *config.Env, regArgs string, isLast bo
 		regOK = true
 		*lastRoute = used
 		printCoreReply(out, regOut, used)
+	} else if ctx.Err() != nil {
+		return "", false, false
 	} else {
 		fmt.Fprintf(errOut, "警告：直连补发上报失败，继续等待首轮握手回包（%d 秒）...\n", retryWait)
 	}
 	if r, pass := sys.PingCore(ctx, env.CoreWGIP, retryWait); pass {
 		return r, true, false
+	}
+	if ctx.Err() != nil {
+		return "", false, false
 	}
 	if !regOK && !isLast {
 		fmt.Fprintln(errOut, "错误：直连补发上报失败且隧道未通，信令链路异常，已取消切换中继")
@@ -640,16 +698,23 @@ func probeDirect(ctx context.Context, env *config.Env, regArgs string, isLast bo
 // CmdDown 关闭 edge 隧道、停自愈守护并尽力清理对端保活。
 func CmdDown(ctx context.Context, paths config.Paths) int {
 	_, hasUtun := sys.ActiveUtun(paths.NameFile(), paths.RunDir)
+	watcherLoaded := sys.LaunchdIsLoaded(ctx, watcherDomain()+"/"+config.WatcherLabel)
 	needClear := hasUtun ||
 		fileExistsOrSymlink(paths.SSHFrag) ||
 		fileExistsOrSymlink(paths.WatcherPlist) ||
-		sys.LaunchdIsLoaded(ctx, watcherDomain()+"/"+config.WatcherLabel)
+		watcherLoaded
 
-	// 先停自愈守护避免关闭期间后台反写状态
-	DisableWatcher(ctx, paths)
+	// 先停自愈守护避免关闭期间后台反写状态，再持 op.lock 串行化在途 wgn up（超时报错不裸奔，防交错复活隧道）
+	disableWatcher(ctx, paths, watcherLoaded)
+	lock, err := sys.AcquireLock(filepath.Join(paths.StateDir, "op.lock"), 15*time.Second)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "错误：另一条 wireguard-net up 仍在执行（等待操作锁超时），请待其结束后重试 wgn down\n")
+		return 1
+	}
+	defer lock.Release()
 	_ = os.Remove(paths.SSHFrag)
 
-	ctlOut, err := runEdgeCtl(ctx, paths, false, "down")
+	ctlOut, err := runEdgeCtl(ctx, paths, "down")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "错误：关闭本地接口失败：%v\n", err)
 		return 1
@@ -671,7 +736,9 @@ func CmdDown(ctx context.Context, paths config.Paths) int {
 }
 
 // CmdStatusCore 输出 core 侧运行状态。
-func CmdStatusCore(ctx context.Context, paths config.Paths) int {
+func CmdStatusCore(ctx context.Context, paths config.Paths, curVer string) int {
+	flushDrift := startInstalledDriftCheck(ctx, paths, curVer, "core")
+	defer flushDrift(os.Stderr)
 	env, _ := config.LoadEnv(paths.EnvFile())
 	fmt.Println("角色：core")
 	if sys.LaunchdIsLoaded(ctx, "system/"+config.CoreLabel) {
@@ -688,6 +755,7 @@ func CmdStatusCore(ctx context.Context, paths config.Paths) int {
 			fmt.Printf("内网 SOCKS5：未就绪（期望 %s）\n", addr)
 		}
 	}
+	fmt.Printf("日志：%s\n", paths.CoreLog)
 
 	iface, ok := sys.ActiveUtun(paths.NameFile(), paths.RunDir)
 	if !ok {
@@ -703,7 +771,9 @@ func CmdStatusCore(ctx context.Context, paths config.Paths) int {
 		}
 	}
 	if os.Geteuid() == 0 {
-		if res, err := sys.RunCmd(ctx, nil, nil, paths.WGBin, "show", iface); err == nil {
+		if err := sys.VerifyRootOwnedExecutables(paths.WGBin); err != nil {
+			fmt.Fprintf(os.Stderr, "警告：安全校验未通过，跳过 wg show（%v）\n", err)
+		} else if res, err := sys.RunCmd(ctx, nil, nil, paths.WGBin, "show", iface); err == nil {
 			fmt.Print(res.Stdout)
 		}
 	} else {
@@ -713,7 +783,7 @@ func CmdStatusCore(ctx context.Context, paths config.Paths) int {
 }
 
 // CmdStatusEdge 输出 edge 侧运行状态。
-func CmdStatusEdge(ctx context.Context, paths config.Paths) int {
+func CmdStatusEdge(ctx context.Context, paths config.Paths, curVer string) int {
 	env, err := config.LoadEnv(paths.EnvFile())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "错误：缺少 %s（请先完成部署）\n", paths.EnvFile())
@@ -723,6 +793,8 @@ func CmdStatusEdge(ctx context.Context, paths config.Paths) int {
 		fmt.Fprintf(os.Stderr, "错误：%s 配置无效：%v\n", paths.EnvFile(), err)
 		return 1
 	}
+	flushDrift := startInstalledDriftCheck(ctx, paths, curVer, "edge")
+	defer flushDrift(os.Stderr)
 
 	fmt.Printf("角色：edge (%s)\n", env.EdgeAlias)
 
@@ -742,7 +814,7 @@ func CmdStatusEdge(ctx context.Context, paths config.Paths) int {
 	ifaceUp := false
 	wgOut := ""
 	if _, ok := sys.ActiveUtun(paths.NameFile(), paths.RunDir); ok {
-		if out, err := runEdgeCtl(ctx, paths, false, "status"); err == nil {
+		if out, err := runEdgeCtl(ctx, paths, "status"); err == nil {
 			ifaceUp = true
 			wgOut = out
 		}
@@ -775,6 +847,7 @@ func CmdStatusEdge(ctx context.Context, paths config.Paths) int {
 	} else {
 		fmt.Println("自愈守护：已关闭")
 	}
+	fmt.Printf("日志：%s\n", paths.WatcherLog)
 
 	if !ifaceUp {
 		fmt.Println("隧道状态：已关闭")

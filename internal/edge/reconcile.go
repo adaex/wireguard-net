@@ -65,7 +65,7 @@ func Reconcile(ctx context.Context, paths config.Paths, reason string, detail st
 			_, hasUtun := sys.ActiveUtun(paths.NameFile(), paths.RunDir)
 			if fileExistsOrSymlink(paths.SSHFrag) || hasUtun {
 				logger.Printf("检测到内网 IPv6（%s），执行清理残留隧道与 SSH 片段", rawV6)
-				_ = CmdUp(ctx, paths, UpOptions{FromWatch: true, Out: logger.Writer(), ErrOut: logger.Writer()})
+				_ = runWatchUp(ctx, paths, logger)
 			} else {
 				logger.Printf("跳过（内网前缀：%s，无残留）", rawV6)
 			}
@@ -122,11 +122,7 @@ func Reconcile(ctx context.Context, paths config.Paths, reason string, detail st
 		if ctx.Err() != nil {
 			return 0
 		}
-		rc = CmdUp(ctx, paths, UpOptions{
-			FromWatch: true,
-			Out:       logger.Writer(),
-			ErrOut:    logger.Writer(),
-		})
+		rc = runWatchUp(ctx, paths, logger)
 		elapsed := int(time.Since(start).Seconds())
 		if rc == 0 {
 			logger.Printf("自愈结束（耗时 %ds）", elapsed)
@@ -156,6 +152,16 @@ func Reconcile(ctx context.Context, paths config.Paths, reason string, detail st
 		}
 	}
 	return rc
+}
+
+func runWatchUp(ctx context.Context, paths config.Paths, logger *sys.Logger) int {
+	upLog := logger.LineWriter("wireguard-net-up")
+	defer upLog.Flush()
+	return CmdUp(ctx, paths, UpOptions{
+		FromWatch: true,
+		Out:       upLog,
+		ErrOut:    upLog,
+	})
 }
 
 func waitV6DAD(ctx context.Context, iface string) {

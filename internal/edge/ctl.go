@@ -1,7 +1,6 @@
 package edge
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -19,43 +18,38 @@ import (
 // RunEdgeCtl 执行 edge 侧唯一经 sudoers 放行的提权控制器。
 // 只接受 4 个固定字面量动作：up | up-relay | down | status，不接受任何外部网络参数。
 func RunEdgeCtl(paths config.Paths, args []string) int {
+	if err := sys.VerifyRootOwnedExecutables(paths.WGBin, paths.WGGOBin); err != nil {
+		fmt.Fprintf(os.Stderr, "错误：安全校验失败（%v）\n", err)
+		return 1
+	}
 	if len(args) != 1 {
 		fmt.Fprintln(os.Stderr, "用法：wireguard-net-edge-ctl <up|up-relay|down|status>")
 		return 2
 	}
 
-	action := args[0]
-	switch action {
+	switch args[0] {
 	case "up":
-		return ctlUp(paths, false)
+		return withEdgeCtlLock(paths, func() int { return ctlUpLocked(paths, false) })
 	case "up-relay":
-		return ctlUp(paths, true)
+		return withEdgeCtlLock(paths, func() int { return ctlUpLocked(paths, true) })
 	case "down":
-		return ctlDown(paths)
+		return withEdgeCtlLock(paths, func() int { return ctlDownLocked(paths) })
 	case "status":
 		return ctlStatus(paths)
 	default:
-		fmt.Fprintf(os.Stderr, "错误：未知动作 '%s'（仅支持 up|up-relay|down|status）\n", action)
+		fmt.Fprintf(os.Stderr, "错误：未知动作 '%s'（仅支持 up|up-relay|down|status）\n", args[0])
 		return 2
 	}
 }
 
-func readCorePubKey(wgConfPath string) (string, error) {
-	f, err := os.Open(wgConfPath)
+func withEdgeCtlLock(paths config.Paths, fn func() int) int {
+	lock, err := sys.AcquireLock(paths.EdgeCtlLockFile(), 10*time.Second)
 	if err != nil {
-		return "", err
+		fmt.Fprintf(os.Stderr, "错误：获取本地控制锁超时（%s）：%v\n", paths.EdgeCtlLockFile(), err)
+		return 1
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "PublicKey") {
-			if eq := strings.IndexByte(line, '='); eq >= 0 {
-				return strings.TrimSpace(line[eq+1:]), nil
-			}
-		}
-	}
-	return "", fmt.Errorf("未在 %s 中找到 PublicKey", wgConfPath)
+	defer lock.Release()
+	return fn()
 }
 
 func ifaceHasKeepalive(ctx context.Context, wgBin, iface string) bool {
@@ -72,7 +66,7 @@ func ifaceHasKeepalive(ctx context.Context, wgBin, iface string) bool {
 	return false
 }
 
-func ctlDown(paths config.Paths) int {
+func ctlDownLocked(paths config.Paths) int {
 	subnet := config.DefaultSubnet
 	if env, err := config.LoadEnv(paths.EnvFile()); err == nil && env.WGSubnet != "" {
 		subnet = env.WGSubnet
@@ -102,7 +96,7 @@ func ctlStatus(paths config.Paths) int {
 	return 0
 }
 
-func ctlUp(paths config.Paths, relayMode bool) int {
+func ctlUpLocked(paths config.Paths, relayMode bool) int {
 	env, err := config.LoadEnv(paths.EnvFile())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "错误：缺少 %s（%v）\n", paths.EnvFile(), err)
@@ -124,7 +118,7 @@ func ctlUp(paths config.Paths, relayMode bool) int {
 			fmt.Fprintf(os.Stderr, "错误：%s 中未配置合法的 WG_RELAY_ENDPOINT\n", paths.EnvFile())
 			return 1
 		}
-		corePub, err = readCorePubKey(paths.WGConf())
+		corePub, err = config.ReadWGConfValue(paths.WGConf(), "PublicKey")
 		if err != nil || !config.IsValidPubKey(corePub) {
 			fmt.Fprintf(os.Stderr, "错误：无法从 %s 提取合法的 core 公钥\n", paths.WGConf())
 			return 1
@@ -189,7 +183,7 @@ func ctlUp(paths config.Paths, relayMode bool) int {
 			return 0
 		}
 		// 残留损坏态：彻底拆除并等待释放 UDP 端口
-		_ = ctlDown(paths)
+		_ = ctlDownLocked(paths)
 	}
 
 	// 新建 utun 接口，失败或中断时彻底清理
@@ -207,7 +201,7 @@ func ctlUp(paths config.Paths, relayMode bool) int {
 				time.Sleep(100 * time.Millisecond)
 			}
 		}
-		_ = ctlDown(paths)
+		_ = ctlDownLocked(paths)
 	}
 
 	if err := os.MkdirAll(paths.RunDir, 0755); err != nil {

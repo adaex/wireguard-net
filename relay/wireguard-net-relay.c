@@ -92,6 +92,7 @@ typedef struct {
     uint8_t    state;            /* SESS_INIT -> SESS_SEEN_INIT -> SESS_CONFIRMED */
     uint8_t    pre_verified;     /* Type 2 时两端均已验证（无缝 rekey 免限额且防未验证覆盖） */
     uint8_t    unconfirmed_pkts; /* 未预验证/漫游握手确认前 Initiator->Responder 限额计数 */
+    uint8_t    roam_unconfirmed[2]; /* 同 IP NAT 换端口后等待对端反向回包确认再刷新 verified */
     uint32_t   idx[2];           /* idx[0]=initiator_idx, idx[1]=responder_idx */
     endpoint_t ep[2];            /* ep[0]=initiator, ep[1]=responder */
     int64_t    last_seen_ms;
@@ -126,6 +127,7 @@ static struct {
     uint64_t rx_valid;
     uint64_t drop_fmt;
     uint64_t drop_rate;
+    uint64_t drop_roam;
     uint64_t drop_other;
     uint64_t fwd_t1;
     uint64_t fwd_t2;
@@ -464,6 +466,8 @@ static int upsert_session(
     g_sessions[slot].state = SESS_INIT;
     g_sessions[slot].pre_verified = both_verified ? 1 : 0;
     g_sessions[slot].unconfirmed_pkts = 0;
+    g_sessions[slot].roam_unconfirmed[0] = 0;
+    g_sessions[slot].roam_unconfirmed[1] = 0;
     g_sessions[slot].idx[0] = idx0;
     g_sessions[slot].idx[1] = idx1;
     g_sessions[slot].ep[0] = ep0;
@@ -496,7 +500,7 @@ static void dump_stats(int64_t now) {
     uint64_t fwd_total = g_stats.fwd_t1 + g_stats.fwd_t2 + g_stats.fwd_t3 + g_stats.fwd_t4;
     fprintf(stderr,
             "wireguard-net-relay: stats peers=%d(verified=%d) pending=%d sessions=%d(confirmed=%d) "
-            "rx=%llu fwd=%llu(t1=%llu,t2=%llu,t3=%llu,t4=%llu) drop_fmt=%llu drop_rate=%llu drop_other=%llu\n",
+            "rx=%llu fwd=%llu(t1=%llu,t2=%llu,t3=%llu,t4=%llu) drop_fmt=%llu drop_rate=%llu drop_roam=%llu drop_other=%llu\n",
             peers, peers_v, pend, sess, sess_c,
             (unsigned long long)g_stats.rx_valid,
             (unsigned long long)fwd_total,
@@ -506,6 +510,7 @@ static void dump_stats(int64_t now) {
             (unsigned long long)g_stats.fwd_t4,
             (unsigned long long)g_stats.drop_fmt,
             (unsigned long long)g_stats.drop_rate,
+            (unsigned long long)g_stats.drop_roam,
             (unsigned long long)g_stats.drop_other);
     fflush(stderr);
 }
@@ -532,33 +537,39 @@ static void handle_packet(int fd, const uint8_t *buf, size_t len, endpoint_t src
         record_pending(read_le32(buf + 4), src, verified, now);
         touch_peer(src, 0, now);
 
-        /* 优先转发给全部已验证端点 */
+        /* 优先转发给全部已验证端点，同时统计活跃已验证端点总数 */
         int sent = 0;
+        int verified_peers = 0;
         for (int i = 0; i < MAX_PEERS; i++) {
-            if (peer_alive(&g_peers[i], now) && g_peers[i].verified && !ep_eq(g_peers[i].ep, src)) {
-                send_pkt(fd, buf, len, g_peers[i].ep);
+            if (peer_alive(&g_peers[i], now) && g_peers[i].verified) {
+                verified_peers++;
+                if (!ep_eq(g_peers[i].ep, src)) {
+                    send_pkt(fd, buf, len, g_peers[i].ep);
+                    g_stats.fwd_t1++;
+                    sent++;
+                }
+            }
+        }
+        /* 仅冷启动阶段（活跃已验证端点不足 2 个）向最新未验证候选扇出，稳态禁止向未验证源泄露 sender_idx */
+        if (verified_peers < 2) {
+            uint8_t picked[MAX_PEERS];
+            memset(picked, 0, sizeof(picked));
+            for (int k = 0; k < MAX_UNVERIFIED_FANOUT; k++) {
+                int best = -1;
+                for (int i = 0; i < MAX_PEERS; i++) {
+                    if (picked[i] || !peer_alive(&g_peers[i], now) || g_peers[i].verified || ep_eq(g_peers[i].ep, src)) {
+                        continue;
+                    }
+                    if (best < 0 || g_peers[i].last_seen_ms > g_peers[best].last_seen_ms) {
+                        best = i;
+                    }
+                }
+                if (best < 0) break;
+                picked[best] = 1;
+                send_pkt(fd, buf, len, g_peers[best].ep);
                 g_stats.fwd_t1++;
                 sent++;
             }
-        }
-        /* 冷启动时顺带转发给最新活跃的少量未验证候选 */
-        uint8_t picked[MAX_PEERS];
-        memset(picked, 0, sizeof(picked));
-        for (int k = 0; k < MAX_UNVERIFIED_FANOUT; k++) {
-            int best = -1;
-            for (int i = 0; i < MAX_PEERS; i++) {
-                if (picked[i] || !peer_alive(&g_peers[i], now) || g_peers[i].verified || ep_eq(g_peers[i].ep, src)) {
-                    continue;
-                }
-                if (best < 0 || g_peers[i].last_seen_ms > g_peers[best].last_seen_ms) {
-                    best = i;
-                }
-            }
-            if (best < 0) break;
-            picked[best] = 1;
-            send_pkt(fd, buf, len, g_peers[best].ep);
-            g_stats.fwd_t1++;
-            sent++;
         }
         if (sent == 0) goto drop_other;
         return;
@@ -578,7 +589,10 @@ static void handle_packet(int fd, const uint8_t *buf, size_t len, endpoint_t src
         endpoint_t initiator = p->src;
         int both_verified = verified && is_verified_peer(initiator, now);
         if (!upsert_session(recv_idx, initiator, sender_idx, src, both_verified, now)) goto drop_other;
-        p->used = 0;
+        /* 禁止未验证源消费并销毁已验证发起方的 pending 槽位 */
+        if (!p->verified || verified) {
+            p->used = 0;
+        }
         touch_peer(initiator, 0, now);
         touch_peer(src, 0, now);
         send_pkt(fd, buf, len, initiator);
@@ -614,6 +628,7 @@ static void handle_packet(int fd, const uint8_t *buf, size_t len, endpoint_t src
     if (!s || ep_eq(s->ep[side], src)) goto drop_other;
 
     int other = side ^ 1;
+    int refresh_ttl = 1;
     if (s->state != SESS_CONFIRMED) {
         if (side == 0) {
             if (s->state != SESS_SEEN_INIT || !ep_eq(s->ep[1], src)) goto drop_other;
@@ -636,14 +651,32 @@ static void handle_packet(int fd, const uint8_t *buf, size_t len, endpoint_t src
         }
     } else {
         int roamed = !ep_eq(s->ep[other], src);
-        if (roamed) s->ep[other] = src;
-        if (roamed || (now - s->peer_touch_ms[other]) >= PEER_TOUCH_INTERVAL_MS) {
-            touch_peer(src, 1, now);
-            s->peer_touch_ms[other] = now;
+        if (roamed) {
+            /* 已确认会话仅允许同 IP NAT 端口刷新，拒绝未知异 IP 单包劫持/提权；未收到回包确认前不续期 TTL */
+            if (src.ip != s->ep[other].ip) {
+                g_stats.drop_roam++;
+                return;
+            }
+            s->ep[other] = src;
+            s->roam_unconfirmed[other] = 1;
+            refresh_ttl = 0;
+        } else {
+            /* 收到已确认方向（other -> side）流量，若目标侧此前曾发生同 IP 漫游，此时可视作反向回包已验证 */
+            if (s->roam_unconfirmed[side]) {
+                s->roam_unconfirmed[side] = 0;
+                touch_peer(s->ep[side], 1, now);
+                s->peer_touch_ms[side] = now;
+            }
+            if (!s->roam_unconfirmed[other] && (now - s->peer_touch_ms[other]) >= PEER_TOUCH_INTERVAL_MS) {
+                touch_peer(src, 1, now);
+                s->peer_touch_ms[other] = now;
+            }
         }
     }
 
-    s->last_seen_ms = now;
+    if (refresh_ttl) {
+        s->last_seen_ms = now;
+    }
     send_pkt(fd, buf, len, s->ep[side]);
     g_stats.fwd_t4++;
     return;
