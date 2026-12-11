@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -748,9 +747,10 @@ func CmdStatusCore(ctx context.Context, paths config.Paths, curVer string) int {
 	}
 
 	if env != nil && env.SocksPort > 0 {
-		addr := fmt.Sprintf("%s:%d", env.LocalIP(), env.SocksPort)
-		if checkTCPListening(addr) {
-			fmt.Printf("内网 SOCKS5：运行中（%s，由 core 降权托管）\n", addr)
+		localIP := env.LocalIP()
+		addr := fmt.Sprintf("%s:%d", localIP, env.SocksPort)
+		if pid, user, ok := findManagedMicrosocks(ctx, paths.MicrosocksBin, localIP, env.SocksPort); ok {
+			fmt.Printf("内网 SOCKS5：运行中（%s，PID %d，%s 降权托管）\n", addr, pid, user)
 		} else {
 			fmt.Printf("内网 SOCKS5：未就绪（期望 %s）\n", addr)
 		}
@@ -869,11 +869,52 @@ func CmdStatusEdge(ctx context.Context, paths config.Paths, curVer string) int {
 	return 1
 }
 
-func checkTCPListening(addr string) bool {
-	conn, err := net.DialTimeout("tcp", addr, time.Second)
-	if err != nil {
-		return false
+// findManagedMicrosocks 通过进程表精确识别由 core 以 nobody 降权托管的受管 microsocks 进程。
+// macOS utun 为 POINTOPOINT 接口，本机 Dial 本端 IP 会落入 utun 丢弃，且非平台签名进程调用 netstat -p tcp 会被内核脱敏为空，
+// 因此以受管二进制路径、降权用户及绑定参数对精确核验最为可靠。
+func findManagedMicrosocks(ctx context.Context, bin, bindIP string, port int) (int, string, bool) {
+	if bin == "" || bindIP == "" || port <= 0 {
+		return 0, "", false
 	}
-	_ = conn.Close()
-	return true
+	res, err := sys.RunCmd(ctx, nil, nil, "/bin/ps", "-axo", "user=,pid=,args=")
+	if err != nil {
+		return 0, "", false
+	}
+	return parseManagedMicrosocksPS(res.Stdout, bin, bindIP, port)
+}
+
+func parseManagedMicrosocksPS(out, bin, bindIP string, port int) (int, string, bool) {
+	portStr := strconv.Itoa(port)
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 7 {
+			continue
+		}
+		user := fields[0]
+		if user != "nobody" && user != "_nobody" {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[1])
+		if err != nil || pid <= 0 {
+			continue
+		}
+		if fields[2] != bin {
+			continue
+		}
+		var gotIP, gotPort string
+		for i := 3; i+1 < len(fields); i++ {
+			switch fields[i] {
+			case "-i":
+				gotIP = fields[i+1]
+				i++
+			case "-p":
+				gotPort = fields[i+1]
+				i++
+			}
+		}
+		if gotIP == bindIP && gotPort == portStr {
+			return pid, user, true
+		}
+	}
+	return 0, "", false
 }
