@@ -841,6 +841,7 @@ func cmdEdge(paths config.Paths, args []string) int {
 		if err := os.MkdirAll(paths.ConfDir, 0755); err != nil {
 			return err
 		}
+		_ = sys.EnsureRunDirPerms(paths.RunDir, paths.NameFile())
 		if err := installSelfBinary(ctx, []string{"wireguard-net-watcher", "wireguard-net-edge-ctl"}); err != nil {
 			return err
 		}

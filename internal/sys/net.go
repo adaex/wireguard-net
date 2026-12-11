@@ -125,6 +125,27 @@ func ReadUtunName(nameFile string) (string, error) {
 	return name, nil
 }
 
+// EnsureRunDirPerms 确保运行目录（/var/run/wireguard）为 0755 且 wg0.name 为 0644。
+// wireguard-go 在目录缺失时会默认以 0700 创建该目录（os.MkdirAll 不会修正已有目录权限），
+// 显式 Chmod 0755 可确保非 root 的 wgn status / watcher 读取 wg0.name 并检查 socket 存在性
+// （UAPI *.sock 与 lock 文件自身保持 0600 root，不受目录 0755 影响）。
+func EnsureRunDirPerms(runDir, nameFile string) error {
+	if err := os.MkdirAll(runDir, 0755); err != nil {
+		return err
+	}
+	if err := os.Chmod(runDir, 0755); err != nil {
+		return err
+	}
+	if nameFile != "" {
+		if _, err := os.Stat(nameFile); err == nil {
+			if err := os.Chmod(nameFile, 0644); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // ActiveUtun 返回当前运行且 UAPI socket 存在的 utun 名称。
 func ActiveUtun(nameFile, runDir string) (string, bool) {
 	iface, err := ReadUtunName(nameFile)

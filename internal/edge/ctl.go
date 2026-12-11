@@ -128,6 +128,9 @@ func ctlUpLocked(paths config.Paths, relayMode bool) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
+	// 幂等修正运行目录权限（防止 wireguard-go 历史创建的 0700 目录阻断非 root wgn status / watcher）
+	_ = sys.EnsureRunDirPerms(paths.RunDir, paths.NameFile())
+
 	// 幂等复用健康接口或原地切换直连/中继，避免反复拆建 utun
 	if iface, ok := sys.ActiveUtun(paths.NameFile(), paths.RunDir); ok {
 		ifRes, ifErr := sys.RunCmd(ctx, nil, nil, "/sbin/ifconfig", iface)
@@ -204,8 +207,8 @@ func ctlUpLocked(paths config.Paths, relayMode bool) int {
 		_ = ctlDownLocked(paths)
 	}
 
-	if err := os.MkdirAll(paths.RunDir, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "错误：创建 %s 失败：%v\n", paths.RunDir, err)
+	if err := sys.EnsureRunDirPerms(paths.RunDir, ""); err != nil {
+		fmt.Fprintf(os.Stderr, "错误：创建或修正 %s 权限失败：%v\n", paths.RunDir, err)
 		return 1
 	}
 	_ = os.Remove(paths.NameFile())
@@ -246,8 +249,8 @@ func ctlUpLocked(paths config.Paths, relayMode bool) int {
 		return 1
 	}
 
-	if err := os.Chmod(paths.NameFile(), 0644); err != nil {
-		return failClean("错误：设置 wg0.name 权限失败")
+	if err := sys.EnsureRunDirPerms(paths.RunDir, paths.NameFile()); err != nil {
+		return failClean("错误：设置运行目录与 wg0.name 权限失败")
 	}
 	if _, err := sys.RunCmd(ctx, nil, nil, "/sbin/ifconfig", iface, "inet", env.WGAddr, localIP, "alias"); err != nil {
 		return failClean(fmt.Sprintf("错误：配置接口 %s 地址失败，已清理残留", iface))
