@@ -211,8 +211,8 @@ func installManagedBinary(ctx context.Context, srcPath, dstPath, signID string) 
 	return nil
 }
 
-// installManagedWGBins 将上游 Homebrew 的 wg / wireguard-go 复制为 root:wheel 0755 受管副本并签名，
-// 防止特权入口执行普通用户可写的 /opt/homebrew/bin 二进制导致本地提权。
+// installManagedWGBins 将上游 wg / wireguard-go（优先随包修复版）复制为 root:wheel 0755 受管副本并签名，
+// 防止特权入口执行普通用户可写的 Homebrew 路径二进制导致本地提权。
 func installManagedWGBins(ctx context.Context, wgSrc, wggoSrc string) error {
 	if err := installManagedBinary(ctx, wgSrc, config.ManagedWGBin, config.WGCodeSignID); err != nil {
 		return fmt.Errorf("安装受管 wg 失败：%w", err)

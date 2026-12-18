@@ -22,7 +22,7 @@ jobs:
           go test -race ./...
           python3 relay/relay_test.py
 
-      - name: Build and sign macOS arm64 binary
+      - name: Build and sign macOS arm64 binaries
         env:
           VERSION: ${{ github.ref_name }}
         run: |
@@ -31,8 +31,9 @@ jobs:
             go build -trimpath -ldflags "-s -w -X main.Version=${VERSION}" \
             -o dist/pkg/wireguard-net ./cmd/wireguard-net
           codesign --force --sign - --identifier local.wireguard-net dist/pkg/wireguard-net
+          ./scripts/build-wireguard-go.sh dist/pkg/wireguard-go
           cp LICENSE README.md dist/pkg/
-          tar -C dist/pkg -czf "dist/wireguard-net_${VERSION}_darwin_arm64.tar.gz" wireguard-net LICENSE README.md
+          tar -C dist/pkg -czf "dist/wireguard-net_${VERSION}_darwin_arm64.tar.gz" wireguard-net wireguard-go LICENSE README.md
           (cd dist && shasum -a 256 "wireguard-net_${VERSION}_darwin_arm64.tar.gz" > checksums.txt)
           cat dist/checksums.txt
 

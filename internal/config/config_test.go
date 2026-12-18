@@ -190,3 +190,67 @@ func TestLaunchdLogPathIdempotentAndReadWGConfValue(t *testing.T) {
 		t.Fatal("expected error for missing key")
 	}
 }
+
+func TestFindUpstreamWGGOBinForExe(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Homebrew Cellar 布局：bin/wireguard-net + libexec/wireguard-go，并通过 prefix/bin/wgn 软链调用
+	cellarBinDir := filepath.Join(root, "Cellar", "wireguard-net", "6.12.6", "bin")
+	cellarLibexecDir := filepath.Join(root, "Cellar", "wireguard-net", "6.12.6", "libexec")
+	prefixBinDir := filepath.Join(root, "bin")
+	for _, d := range []string{cellarBinDir, cellarLibexecDir, prefixBinDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cellarExe := filepath.Join(cellarBinDir, "wireguard-net")
+	bundledLibexec := filepath.Join(cellarLibexecDir, "wireguard-go")
+	for _, f := range []string{cellarExe, bundledLibexec} {
+		if err := os.WriteFile(f, []byte("#!/bin/sh\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wgnLink := filepath.Join(prefixBinDir, "wgn")
+	if err := os.Symlink(cellarExe, wgnLink); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindUpstreamWGGOBinForExe(wgnLink); got != bundledLibexec {
+		t.Fatalf("expected Homebrew libexec wireguard-go %q, got %q", bundledLibexec, got)
+	}
+
+	// 2. 扁平解压目录布局：同目录下并列 wireguard-net 与 wireguard-go
+	flatDir := filepath.Join(root, "tarball")
+	if err := os.MkdirAll(flatDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	flatExe := filepath.Join(flatDir, "wireguard-net")
+	flatWGGO := filepath.Join(flatDir, "wireguard-go")
+	for _, f := range []string{flatExe, flatWGGO} {
+		if err := os.WriteFile(f, []byte("#!/bin/sh\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := FindUpstreamWGGOBinForExe(flatExe); got != flatWGGO {
+		t.Fatalf("expected sibling wireguard-go %q, got %q", flatWGGO, got)
+	}
+
+	// 3. 无随包 wireguard-go 时回退默认路径（绝不返回受管安装目标本身）
+	lonelyDir := filepath.Join(root, "lonely")
+	if err := os.MkdirAll(lonelyDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	lonelyExe := filepath.Join(lonelyDir, "wireguard-net")
+	if err := os.WriteFile(lonelyExe, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	got := FindUpstreamWGGOBinForExe(lonelyExe)
+	if got == ManagedWGGOBin || (got != DefaultWGGOBin && got != "/usr/local/bin/wireguard-go") {
+		t.Fatalf("expected fallback system wireguard-go, got %q", got)
+	}
+	if gotManaged := FindUpstreamWGGOBinForExe(InstalledBin); gotManaged == ManagedWGGOBin {
+		t.Fatalf("must not treat ManagedWGGOBin itself as upstream source: %q", gotManaged)
+	}
+}

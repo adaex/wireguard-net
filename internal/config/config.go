@@ -130,9 +130,33 @@ func FindUpstreamWGBin() string {
 	return findBin(DefaultWGBin, DefaultWGBin, "/usr/local/bin/wg")
 }
 
-// FindUpstreamWGGOBin 查找宿主机安装的上游 wireguard-go 二进制（供 install 复制到 root 受管目录）。
+// FindUpstreamWGGOBin 查找随包或宿主机安装的 wireguard-go 二进制（供 install 复制到 root 受管目录）。
+// 优先使用随 wireguard-net 一并分发的修复版（Homebrew libexec 或同目录），缺失时回退系统/Homebrew 版。
 func FindUpstreamWGGOBin() string {
-	return findBin(DefaultWGGOBin, DefaultWGGOBin, "/usr/local/bin/wireguard-go")
+	exe, _ := os.Executable()
+	return FindUpstreamWGGOBinForExe(exe)
+}
+
+// FindUpstreamWGGOBinForExe 按给定主程序路径查找 wireguard-go 上游源（便于单测注入临时布局）。
+func FindUpstreamWGGOBinForExe(exePath string) string {
+	var candidates []string
+	if exePath != "" {
+		if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+			exePath = resolved
+		}
+		exeDir := filepath.Dir(exePath)
+		for _, c := range []string{
+			filepath.Join(filepath.Dir(exeDir), "libexec", "wireguard-go"),
+			filepath.Join(exeDir, "wireguard-go"),
+		} {
+			clean := filepath.Clean(c)
+			if clean != ManagedWGGOBin {
+				candidates = append(candidates, clean)
+			}
+		}
+	}
+	candidates = append(candidates, DefaultWGGOBin, "/usr/local/bin/wireguard-go")
+	return findBin(DefaultWGGOBin, candidates...)
 }
 
 // IsExecutableFile 判断路径指向常规可执行文件（非目录且含执行权限）。

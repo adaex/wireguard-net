@@ -22,3 +22,5 @@ jobs:
         run: go build -o wireguard-net ./cmd/wireguard-net
       - name: Test C blind relay
         run: python3 relay/relay_test.py
+      - name: Build & test patched wireguard-go
+        run: ./scripts/build-wireguard-go.sh "${RUNNER_TEMP}/wireguard-go"

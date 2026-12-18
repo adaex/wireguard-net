@@ -55,6 +55,7 @@ class WireguardNet < Formula
   def install
     bin.install "wireguard-net"
     bin.install_symlink "wireguard-net" => "wgn"
+    libexec.install "wireguard-go" if File.exist?("wireguard-go")
   end
 
   def caveats
@@ -69,6 +70,7 @@ class WireguardNet < Formula
   test do
     assert_match version.to_s, shell_output("#{bin}/wireguard-net version")
     assert_match version.to_s, shell_output("#{bin}/wgn version")
+    assert_match "wireguard-go", shell_output("#{libexec}/wireguard-go --version") if (libexec/"wireguard-go").exist?
   end
 end
 EOF
