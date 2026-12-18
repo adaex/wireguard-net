@@ -2,6 +2,7 @@ package install
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -209,6 +210,21 @@ func installManagedBinary(ctx context.Context, srcPath, dstPath, signID string) 
 		return fmt.Errorf("受管二进制权限校验未通过（请检查 %s 及上级目录属主须为 root 且禁止组/其他用户写）：%w", dstPath, err)
 	}
 	return nil
+}
+
+func fileSHA256(path string) ([32]byte, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return [32]byte{}, false
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, true
 }
 
 // installManagedWGBins 将上游 wg / wireguard-go（优先随包修复版）复制为 root:wheel 0755 受管副本并签名，
@@ -891,10 +907,12 @@ func cmdEdge(paths config.Paths, args []string) int {
 			fmt.Fprintf(os.Stderr, "错误：升级后 edge 配置无效：%v\n", err)
 			return 2
 		}
+		prevWGGOHash, hadPrevWGGO := fileSHA256(config.ManagedWGGOBin)
 		if err := installEdgeCommon(); err != nil {
 			fmt.Fprintf(os.Stderr, "错误：%v\n", err)
 			return 1
 		}
+		newWGGOHash, hasNewWGGO := fileSHA256(config.ManagedWGGOBin)
 		if coreWGIPSet {
 			if err := rewriteEdgeWGConf(paths, env); err != nil {
 				fmt.Fprintf(os.Stderr, "错误：同步更新 %s 失败：%v\n", paths.WGConf(), err)
@@ -910,6 +928,11 @@ func cmdEdge(paths config.Paths, args []string) int {
 			fmt.Println("✓ edge 二进制、sudoers、env 与 wg0.conf 已更新（保留现有密钥）")
 		} else {
 			fmt.Println("✓ edge 二进制、sudoers 与配置已更新（保留现有密钥与 wg0.conf）")
+		}
+		if hadPrevWGGO && hasNewWGGO && prevWGGOHash != newWGGOHash {
+			if _, active := sys.ActiveUtun(paths.NameFile(), paths.RunDir); active {
+				fmt.Println("提示：受管 wireguard-go 已更新，当前运行中的隧道仍沿用旧进程；如需立即切换请执行 wgn down && wgn up")
+			}
 		}
 		return 0
 	}

@@ -237,7 +237,7 @@ func TestFindUpstreamWGGOBinForExe(t *testing.T) {
 		t.Fatalf("expected sibling wireguard-go %q, got %q", flatWGGO, got)
 	}
 
-	// 3. 无随包 wireguard-go 时回退默认路径（绝不返回受管安装目标本身）
+	// 3. 无随包 wireguard-go 时回退默认路径（优先 Homebrew opt libexec，绝不返回受管安装目标本身）
 	lonelyDir := filepath.Join(root, "lonely")
 	if err := os.MkdirAll(lonelyDir, 0755); err != nil {
 		t.Fatal(err)
@@ -246,11 +246,17 @@ func TestFindUpstreamWGGOBinForExe(t *testing.T) {
 	if err := os.WriteFile(lonelyExe, []byte("#!/bin/sh\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	got := FindUpstreamWGGOBinForExe(lonelyExe)
-	if got == ManagedWGGOBin || (got != DefaultWGGOBin && got != "/usr/local/bin/wireguard-go") {
-		t.Fatalf("expected fallback system wireguard-go, got %q", got)
+	validFallbacks := map[string]bool{
+		DefaultBundledWGGOBin:                              true,
+		"/usr/local/opt/wireguard-net/libexec/wireguard-go": true,
+		DefaultWGGOBin:                                     true,
+		"/usr/local/bin/wireguard-go":                      true,
 	}
-	if gotManaged := FindUpstreamWGGOBinForExe(InstalledBin); gotManaged == ManagedWGGOBin {
+	got := FindUpstreamWGGOBinForExe(lonelyExe)
+	if got == ManagedWGGOBin || !validFallbacks[got] {
+		t.Fatalf("expected fallback system/bundled wireguard-go, got %q", got)
+	}
+	if gotManaged := FindUpstreamWGGOBinForExe(InstalledBin); gotManaged == ManagedWGGOBin || !validFallbacks[gotManaged] {
 		t.Fatalf("must not treat ManagedWGGOBin itself as upstream source: %q", gotManaged)
 	}
 }

@@ -7,7 +7,7 @@
 - **单 Go 二进制（零第三方依赖）**：统一承担 CLI、core 守护、edge 唤醒/换网自愈守护（`IOKit` + `SCDynamicStore`）、提权控制与安装配对；按 `argv[0]` 分发锁死最小权限边界
 - **优先 IPv6 直连，自动降级盲中继**：使用内核无发包 UDP6 `connect`（RFC 6724）精准取当前出站公网 IPv6；无公网 IPv6 或直连被拦时无缝切至 L4 UDP 盲中继
 - **零密钥盲中继**：`relay/wireguard-net-relay.c` 纯 C99 实现，仅按 WireGuard 帧头索引单播转发密文包，中转机不持有任何密钥、不加入私网，常驻内存低于 100 KB
-- **安全提权隔离**：Homebrew 仅提供用户态 CLI（`/opt/homebrew/bin/{wireguard-net,wgn}`）；`sudo wgn install` 复制自身到 `root:wheel 0755` 的 `/usr/local/libexec/wireguard-net/wireguard-net` 并执行固定 `codesign --identifier local.wireguard-net`，`sudoers` 仅放行 root 实体硬链接的最小白名单动作
+- **安全提权隔离**：Homebrew 仅提供用户态 CLI（`/opt/homebrew/bin/{wireguard-net,wgn}`）与随包修复版 `wireguard-go`（`libexec/wireguard-go`，修复上游双栈 `udpAddrPool` IPv6 截断缺陷）；`sudo wgn install` 将受管二进制复制到 `root:wheel 0755` 的 `/usr/local/libexec/wireguard-net/` 并执行固定 `codesign --identifier local.wireguard-net*`，`sudoers` 仅放行 root 实体硬链接的最小白名单动作
 - **macOS 友好与自愈**：
   - `IORegisterForSystemPower` 仅响应真实唤醒（过滤合盖 DarkWake），唤醒 1s 去抖快速恢复（最多顺延至 2s），换网 3s 去抖防振荡
   - `SCDynamicStore` 同时监听 `Global/IPv4`、`Global/IPv6`、`Interface/en[0-9]+/IPv6`、`Interface/utun[0-9]+/IPv4`

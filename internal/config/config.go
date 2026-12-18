@@ -34,8 +34,9 @@ const (
 	WGCodeSignID         = CodeSignID + ".wg"
 	WGGOCodeSignID       = CodeSignID + ".wireguard-go"
 	MicrosocksCodeSignID = CodeSignID + ".microsocks"
-	DefaultWGBin         = "/opt/homebrew/bin/wg"
-	DefaultWGGOBin       = "/opt/homebrew/bin/wireguard-go"
+	DefaultWGBin          = "/opt/homebrew/bin/wg"
+	DefaultBundledWGGOBin = "/opt/homebrew/opt/wireguard-net/libexec/wireguard-go"
+	DefaultWGGOBin        = "/opt/homebrew/bin/wireguard-go"
 
 	DefaultCoreIP      = "172.31.250.1"
 	DefaultSubnet      = "172.31.250.0/24"
@@ -155,7 +156,12 @@ func FindUpstreamWGGOBinForExe(exePath string) string {
 			}
 		}
 	}
-	candidates = append(candidates, DefaultWGGOBin, "/usr/local/bin/wireguard-go")
+	candidates = append(candidates,
+		DefaultBundledWGGOBin,
+		"/usr/local/opt/wireguard-net/libexec/wireguard-go",
+		DefaultWGGOBin,
+		"/usr/local/bin/wireguard-go",
+	)
 	return findBin(DefaultWGGOBin, candidates...)
 }
 
