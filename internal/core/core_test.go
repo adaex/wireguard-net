@@ -133,6 +133,49 @@ func TestPruneStalePeers(t *testing.T) {
 	}
 }
 
+func TestPruneStalePeersRefreshesMtimeAndAvoidsRepeatedFork(t *testing.T) {
+	pub := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	callsFile := filepath.Join(t.TempDir(), "wg-show.calls")
+	wgScript := "#!/bin/sh\nif [ \"$1\" = \"show\" ]; then\n  echo show >> \"" + callsFile + "\"\n  printf '%s\\t4540\\n' '" + pub + "'\n  exit 0\nfi\nexit 0\n"
+	paths, _, _ := setupCoreFixture(t, wgScript)
+
+	epPath := filepath.Join(paths.EndpointsDir(), "edge1")
+	_ = os.WriteFile(epPath, []byte("203.0.113.10:13345\n"), 0600)
+	oldTime := time.Unix(1000, 0)
+	_ = os.Chtimes(epPath, oldTime, oldTime)
+
+	logger := sys.NewLogger("test", nil)
+
+	// now=4600 时原 mtime(1000) 已超 3600s，触发一次 wg show；
+	// 查到最新握手 4540 仍活跃，不清理且将文件 mtime 推进到 4540
+	PruneStalePeers(context.Background(), paths, "utun9", 3600, 4600, logger)
+	st, err := os.Stat(epPath)
+	if err != nil {
+		t.Fatalf("active peer endpoint must be kept: %v", err)
+	}
+	if st.ModTime().Unix() != 4540 {
+		t.Fatalf("expected mtime refreshed to latest handshake 4540, got %d", st.ModTime().Unix())
+	}
+
+	// 后续在 4540+3600=8140 之前均应命中无锁快路径，零新增 wg show fork
+	PruneStalePeers(context.Background(), paths, "utun9", 3600, 4660, logger)
+	PruneStalePeers(context.Background(), paths, "utun9", 3600, 8000, logger)
+	raw, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatalf("expected calls log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected only 1 wg show call before 8140, got %d: %v", len(lines), lines)
+	}
+
+	// 到达 8140（距最后握手 4540 恰好满 3600s）必须准时清理，误差 0s
+	PruneStalePeers(context.Background(), paths, "utun9", 3600, 8140, logger)
+	if _, err := os.Stat(epPath); !os.IsNotExist(err) {
+		t.Fatalf("expected endpoint pruned exactly at 4540+3600=8140, err=%v", err)
+	}
+}
+
 func TestPruneScheduleWallClockJump(t *testing.T) {
 	sched := newPruneSchedule(1000, 60, 60, 3600)
 

@@ -27,29 +27,80 @@ func DetectOutboundV6() string {
 	return addr.IP.String()
 }
 
-// HasDefaultV4 检查当前是否存在 IPv4 默认路由。
-func HasDefaultV4(ctx context.Context) bool {
-	_, err := RunCmd(ctx, nil, nil, "/sbin/route", "-n", "get", "default")
-	return err == nil
-}
-
-// DefaultV6Iface 检查是否存在 IPv6 默认路由，并返回出口网卡名（如 en0）。
-func DefaultV6Iface(ctx context.Context) (iface string, ok bool) {
-	res, err := RunCmd(ctx, nil, nil, "/sbin/route", "-n", "get", "-inet6", "default")
-	if err != nil {
-		return "", false
-	}
-	for _, line := range strings.Split(res.Stdout, "\n") {
+// ParseRouteInterface 从 `/sbin/route -n get` 的 stdout 提取出口网卡名。
+// macOS 上 route 查无路由（not in table）时退出码仍为 0 且 stdout 为空，必须以存在非空 interface 行为准；
+// 若路由带 REJECT/BLACKHOLE 标记同样视为无有效出口路由。
+func ParseRouteInterface(out string) (string, bool) {
+	var iface string
+	for _, line := range strings.Split(out, "\n") {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "interface:") {
 			rest := strings.TrimSpace(strings.TrimPrefix(t, "interface:"))
 			fields := strings.Fields(rest)
 			if len(fields) > 0 {
-				return fields[0], true
+				iface = fields[0]
+			}
+		} else if strings.HasPrefix(t, "flags:") {
+			if strings.Contains(t, "REJECT") || strings.Contains(t, "BLACKHOLE") {
+				return "", false
 			}
 		}
 	}
-	return "", true
+	if iface == "" {
+		return "", false
+	}
+	return iface, true
+}
+
+// HasDefaultV4 检查当前是否存在有效的 IPv4 默认路由。
+func HasDefaultV4(ctx context.Context) bool {
+	res, err := RunCmd(ctx, nil, nil, "/sbin/route", "-n", "get", "default")
+	if err != nil {
+		return false
+	}
+	_, ok := ParseRouteInterface(res.Stdout)
+	return ok
+}
+
+// DefaultV6Iface 检查是否存在有效的 IPv6 默认路由，并返回出口网卡名（如 en0）。
+func DefaultV6Iface(ctx context.Context) (iface string, ok bool) {
+	res, err := RunCmd(ctx, nil, nil, "/sbin/route", "-n", "get", "-inet6", "default")
+	if err != nil {
+		return "", false
+	}
+	return ParseRouteInterface(res.Stdout)
+}
+
+// CheckDefaultRoute 优先检测 IPv6 默认路由，若无则回退检测 IPv4 默认路由；
+// 仅在 ctx 已取消或超时时返回非 nil error，避免调用方将取消误判为离线。
+func CheckDefaultRoute(ctx context.Context) (v6Iface string, hasRoute bool, err error) {
+	if iface, ok := DefaultV6Iface(ctx); ok {
+		return iface, true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	hasV4 := HasDefaultV4(ctx)
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	return "", hasV4, nil
+}
+
+// IsUtunOnlyKeys 判断变更键列表中是否全部为非空 utun* 接口键。
+func IsUtunOnlyKeys(keys []string) bool {
+	hasAny := false
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		hasAny = true
+		if !strings.HasPrefix(k, "utun") {
+			return false
+		}
+	}
+	return hasAny
 }
 
 // HasUsableV6 检查 IPv6 出口网卡是否存在非 tentative/duplicated/detached/deprecated 的非链路本地地址。
@@ -57,11 +108,8 @@ func HasUsableV6(ctx context.Context, iface string) bool {
 	if iface == "" {
 		var ok bool
 		iface, ok = DefaultV6Iface(ctx)
-		if !ok {
+		if !ok || iface == "" {
 			return false
-		}
-		if iface == "" {
-			return true
 		}
 	}
 	res, err := RunCmd(ctx, nil, nil, "/sbin/ifconfig", iface, "inet6")
@@ -187,8 +235,8 @@ func ResetStaticPeer(ctx context.Context, wgBin, iface, pubkey, peerIP string) e
 	return err
 }
 
-// HasRecentHandshake 检查 `wg show <iface> latest-handshakes` 输出中目标公钥是否在 maxAge 秒内握手过。
-func HasRecentHandshake(hsOut, targetPub string, now int64, maxAge int64) bool {
+// LatestHandshake 从 `wg show <iface> latest-handshakes` 输出中提取目标公钥的最新握手 Unix 时间戳。
+func LatestHandshake(hsOut, targetPub string) (int64, bool) {
 	for _, line := range strings.Split(hsOut, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 || fields[0] != targetPub {
@@ -196,9 +244,9 @@ func HasRecentHandshake(hsOut, targetPub string, now int64, maxAge int64) bool {
 		}
 		ts, err := strconv.ParseInt(fields[1], 10, 64)
 		if err != nil || ts <= 0 {
-			return false
+			return 0, false
 		}
-		return now-ts < maxAge
+		return ts, true
 	}
-	return false
+	return 0, false
 }

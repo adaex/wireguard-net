@@ -25,6 +25,9 @@ type CmdResult struct {
 
 // RunCmd 在独立进程组中执行外部命令；ctx 取消时先向进程组发 SIGTERM，最多等 2 秒后补 SIGKILL。
 func RunCmd(ctx context.Context, env []string, stdin io.Reader, name string, args ...string) (*CmdResult, error) {
+	if err := ctx.Err(); err != nil {
+		return &CmdResult{ExitCode: -1}, err
+	}
 	cmd := exec.Command(name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if len(env) > 0 {

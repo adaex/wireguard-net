@@ -150,7 +150,8 @@ func ctlUpLocked(paths config.Paths, relayMode bool) int {
 			}
 			if !needRoute {
 				rRes, rErr := sys.RunCmd(ctx, nil, nil, "/sbin/route", "-n", "get", "-inet", env.WGSubnet)
-				if rErr != nil || (!strings.Contains(rRes.Stdout, "interface: "+iface+"\n") && !strings.HasSuffix(strings.TrimSpace(rRes.Stdout), "interface: "+iface)) {
+				gotIface, ok := sys.ParseRouteInterface(rRes.Stdout)
+				if rErr != nil || !ok || gotIface != iface {
 					needRoute = true
 				}
 			}

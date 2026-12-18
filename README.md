@@ -9,7 +9,7 @@
 - **零密钥盲中继**：`relay/wireguard-net-relay.c` 纯 C99 实现，仅按 WireGuard 帧头索引单播转发密文包，中转机不持有任何密钥、不加入私网，常驻内存低于 100 KB
 - **安全提权隔离**：Homebrew 仅提供用户态 CLI（`/opt/homebrew/bin/{wireguard-net,wgn}`）；`sudo wgn install` 复制自身到 `root:wheel 0755` 的 `/usr/local/libexec/wireguard-net/wireguard-net` 并执行固定 `codesign --identifier local.wireguard-net`，`sudoers` 仅放行 root 实体硬链接的最小白名单动作
 - **macOS 友好与自愈**：
-  - `IORegisterForSystemPower` 仅响应真实唤醒（过滤合盖 DarkWake），唤醒 1s 去抖快速恢复，换网 3s 去抖防振荡
+  - `IORegisterForSystemPower` 仅响应真实唤醒（过滤合盖 DarkWake），唤醒 1s 去抖快速恢复（最多顺延至 2s），换网 3s 去抖防振荡
   - `SCDynamicStore` 同时监听 `Global/IPv4`、`Global/IPv6`、`Interface/en[0-9]+/IPv6`、`Interface/utun[0-9]+/IPv4`
   - LaunchAgent/LaunchDaemon 升级统一采用 `bootout` + `bootstrap`（避免 macOS LWCR 签名失效崩溃）
   - 内置 1 MiB 实时滚动日志

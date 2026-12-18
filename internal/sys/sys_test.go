@@ -90,17 +90,87 @@ func TestRunCmdCancelKillsProcessGroup(t *testing.T) {
 	}
 }
 
-func TestHasRecentHandshake(t *testing.T) {
+func TestRunCmdCanceledCtxDoesNotSpawn(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "should-not-exist")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	res, err := RunCmd(ctx, nil, nil, "/usr/bin/touch", marker)
+	if err == nil || res.ExitCode != -1 {
+		t.Fatalf("expected canceled error with exitCode=-1, got res=%+v err=%v", res, err)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("canceled ctx must not spawn subprocess, marker stat err=%v", statErr)
+	}
+}
+
+func TestParseRouteInterface(t *testing.T) {
+	v4Out := `   route to: default
+destination: default
+       mask: default
+    gateway: 192.0.2.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+`
+	if iface, ok := ParseRouteInterface(v4Out); !ok || iface != "en0" {
+		t.Fatalf("expected en0/true, got %q/%v", iface, ok)
+	}
+
+	v6Out := `   route to: ::
+destination: ::
+       mask: default
+    gateway: fe80::1%en7
+  interface: en7
+      flags: <UP,GATEWAY,DONE,PRCLONING,GLOBAL>
+`
+	if iface, ok := ParseRouteInterface(v6Out); !ok || iface != "en7" {
+		t.Fatalf("expected en7/true, got %q/%v", iface, ok)
+	}
+
+	// macOS route -n get 查无路由（not in table）时退出码为 0 且 stdout 为空
+	if iface, ok := ParseRouteInterface(""); ok || iface != "" {
+		t.Fatalf("empty stdout must report no route, got %q/%v", iface, ok)
+	}
+	if iface, ok := ParseRouteInterface("   route to: default\n    gateway: 192.0.2.1\n"); ok || iface != "" {
+		t.Fatalf("missing interface line must report no route, got %q/%v", iface, ok)
+	}
+	// REJECT / BLACKHOLE 路由不算有效出口
+	rejectOut := "  interface: lo0\n      flags: <UP,REJECT,STATIC>\n"
+	if iface, ok := ParseRouteInterface(rejectOut); ok || iface != "" {
+		t.Fatalf("REJECT route must report no route, got %q/%v", iface, ok)
+	}
+	blackholeOut := "  interface: lo0\n      flags: <UP,BLACKHOLE,STATIC>\n"
+	if iface, ok := ParseRouteInterface(blackholeOut); ok || iface != "" {
+		t.Fatalf("BLACKHOLE route must report no route, got %q/%v", iface, ok)
+	}
+}
+
+func TestLatestHandshake(t *testing.T) {
 	pub := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	out := pub + "\t1700000000\n"
-	if !HasRecentHandshake(out, pub, 1700003000, 3600) {
-		t.Fatal("expected recent handshake")
+	if ts, ok := LatestHandshake(out, pub); !ok || ts != 1700000000 {
+		t.Fatalf("expected ts=1700000000/true, got %d/%v", ts, ok)
 	}
-	if HasRecentHandshake(out, pub, 1700004000, 3600) {
-		t.Fatal("expected expired handshake")
+	if _, ok := LatestHandshake(pub+"\t0\n", pub); ok {
+		t.Fatal("timestamp 0 must return ok=false")
 	}
-	if HasRecentHandshake(pub+"\t0\n", pub, 1700000010, 3600) {
-		t.Fatal("timestamp 0 must not count as recent")
+	if _, ok := LatestHandshake("other\t1700000000\n", pub); ok {
+		t.Fatal("unmatched pubkey must return ok=false")
+	}
+}
+
+func TestIsUtunOnlyKeysAndCheckDefaultRouteCanceled(t *testing.T) {
+	if !IsUtunOnlyKeys([]string{"utun4/IPv4", " utun6/IPv4 "}) {
+		t.Fatal("expected utun-only keys true")
+	}
+	if IsUtunOnlyKeys(nil) || IsUtunOnlyKeys([]string{"", "  "}) || IsUtunOnlyKeys([]string{"en0/IPv6", "utun4/IPv4"}) {
+		t.Fatal("expected non-utun or empty keys false")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if v6, ok, err := CheckDefaultRoute(ctx); err == nil || ok || v6 != "" {
+		t.Fatalf("canceled ctx must return error without misreporting offline, got v6=%q ok=%v err=%v", v6, ok, err)
 	}
 }
 

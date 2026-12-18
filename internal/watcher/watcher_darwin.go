@@ -87,8 +87,11 @@ func Run(paths config.Paths) int {
 	}
 
 	cfg := DefaultConfig()
-	ctrl := NewController(cfg, func(ctx context.Context, reason, detail string) int {
-		return edge.Reconcile(ctx, paths, reason, detail, logger)
+	ctrl := NewController(cfg, func(ctx context.Context, ev Event) int {
+		return edge.Reconcile(ctx, paths, ev.Reason, ev.Detail, logger, &edge.ReconcileHooks{
+			NetChanged:        ev.NetChanged,
+			ConsumeNetPending: ev.ConsumeNetPending,
+		})
 	}, logger)
 
 	activeMu.Lock()
@@ -114,7 +117,8 @@ func Run(paths config.Paths) int {
 		}
 	}()
 
-	logger.Printf("已启动（wake=%dms, network=%dms）", cfg.WakeDebounce.Milliseconds(), cfg.NetworkDebounce.Milliseconds())
+	logger.Printf("已启动（wake=%dms/%dms, network=%dms）",
+		cfg.WakeDebounce.Milliseconds(), cfg.WakeMaxDelay.Milliseconds(), cfg.NetworkDebounce.Milliseconds())
 	ctrl.Schedule(ReasonStartup, nil)
 
 	rc := int(C.wgn_run_darwin_watcher())

@@ -370,7 +370,13 @@ func PruneStalePeers(ctx context.Context, paths config.Paths, iface string, idle
 		if !ok || !config.IsValidIPv4(peer.IP) || !config.IsValidPubKey(peer.PubKey) {
 			continue
 		}
-		if sys.HasRecentHandshake(res.Stdout, peer.PubKey, now, idleSecs) {
+		if hsUnix, ok := sys.LatestHandshake(res.Stdout, peer.PubKey); ok && now-hsUnix < idleSecs {
+			// 将落盘端点 mtime 推进到最新握手时间（不晚于当前墙钟），
+			// 使无锁快路径在接下来最多 idleSecs 内免于每分钟重复加锁 fork wg show，且不推迟真实止损时刻
+			if hsUnix > st.ModTime().Unix() && hsUnix <= now {
+				hsTime := time.Unix(hsUnix, 0)
+				_ = os.Chtimes(epPath, hsTime, hsTime)
+			}
 			continue
 		}
 		if err := sys.ResetStaticPeer(ctx, paths.WGBin, iface, peer.PubKey, peer.IP); err == nil {

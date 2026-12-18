@@ -129,11 +129,30 @@ func sshCoreVia(ctx context.Context, env *config.Env, route SignalRoute, remoteC
 	return sys.RunCmd(ctx, cmdEnv, strings.NewReader(""), "/usr/bin/ssh", args...)
 }
 
+func summarizeSSHError(stderr string, runErr error) string {
+	for _, line := range strings.Split(stderr, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "Warning: Permanently added") || strings.HasPrefix(line, "** ") || strings.Trim(line, "@") == "" {
+			continue
+		}
+		line = strings.Join(strings.Fields(line), " ")
+		if runes := []rune(line); len(runes) > 160 {
+			line = string(runes[:157]) + "..."
+		}
+		return line
+	}
+	if runErr != nil {
+		return runErr.Error()
+	}
+	return "unknown error"
+}
+
 func signalCore(ctx context.Context, env *config.Env, remoteCmd string, fast bool, preferred *SignalRoute) (out string, used *SignalRoute, err error) {
 	routes := BuildSignalRoutes(env, preferred)
 	if len(routes) == 0 {
 		return "", nil, fmt.Errorf("未配置可用信令路由")
 	}
+	var failures []string
 	for _, r := range routes {
 		res, runErr := sshCoreVia(ctx, env, r, remoteCmd, fast)
 		if fast {
@@ -153,8 +172,9 @@ func signalCore(ctx context.Context, env *config.Env, remoteCmd string, fast boo
 			}
 			return "", nil, fmt.Errorf("%s", msg)
 		}
+		failures = append(failures, fmt.Sprintf("%s: %s", r.Label(), summarizeSSHError(res.Stderr, runErr)))
 	}
-	return "", nil, fmt.Errorf("全部信令通道不可达")
+	return "", nil, fmt.Errorf("全部信令通道不可达（%s）", strings.Join(failures, "; "))
 }
 
 func buildRegisterRemoteCmd(env *config.Env, regArgs string) string {
@@ -225,8 +245,7 @@ func EnableWatcher(ctx context.Context, paths config.Paths) error {
 		return nil
 	}
 
-	_ = os.MkdirAll(paths.StateDir, 0700)
-	_ = sys.WriteFileAtomic(filepath.Join(paths.StateDir, "last-up"), []byte(strconv.FormatInt(time.Now().Unix(), 10)+"\n"), 0600, -1, -1)
+	writeStateTimestamp(paths.StateDir, stateLastUp)
 
 	if !loaded {
 		return sys.BootstrapLaunchdService(ctx, domain, paths.WatcherPlist)
@@ -234,31 +253,65 @@ func EnableWatcher(ctx context.Context, paths config.Paths) error {
 	return sys.ReloadLoadedLaunchdService(ctx, domain, config.WatcherLabel, paths.WatcherPlist)
 }
 
+const (
+	stateDirectV6       = "direct-v6"
+	stateFailedDirectV6 = "failed-direct-v6"
+	stateLastUp         = "last-up"
+	stateLastUtun       = "last-utun"
+)
+
 func disableWatcher(ctx context.Context, paths config.Paths, stopService bool) {
 	if stopService {
 		_ = sys.BootoutLoaded(ctx, watcherDomain()+"/"+config.WatcherLabel)
 	}
 	_ = os.Remove(paths.WatcherPlist)
-	_ = os.Remove(filepath.Join(paths.StateDir, "direct-v6"))
-	_ = os.Remove(filepath.Join(paths.StateDir, "failed-direct-v6"))
-	_ = os.Remove(filepath.Join(paths.StateDir, "last-up"))
+	for _, name := range []string{stateDirectV6, stateFailedDirectV6, stateLastUp, stateLastUtun} {
+		_ = os.Remove(filepath.Join(paths.StateDir, name))
+	}
 }
 
-func recordTunnelState(stateDir, modeTag, v6 string) {
+func writeStateTimestamp(stateDir, name string) {
+	_ = os.MkdirAll(stateDir, 0700)
+	_ = sys.WriteFileAtomic(filepath.Join(stateDir, name), []byte(strconv.FormatInt(time.Now().Unix(), 10)+"\n"), 0600, -1, -1)
+}
+
+func recordUtunState(stateDir, state string) {
+	_ = os.MkdirAll(stateDir, 0700)
+	_ = sys.WriteFileAtomic(filepath.Join(stateDir, stateLastUtun), []byte(state+"\n"), 0600, -1, -1)
+}
+
+func recordTunnelState(stateDir, modeTag, v6 string, recordDirectFailure bool) {
 	_ = os.MkdirAll(stateDir, 0700)
 	if modeTag == "direct" && v6 != "" {
-		_ = sys.WriteFileAtomic(filepath.Join(stateDir, "direct-v6"), []byte(v6+"\n"), 0600, -1, -1)
-		_ = os.Remove(filepath.Join(stateDir, "failed-direct-v6"))
+		_ = sys.WriteFileAtomic(filepath.Join(stateDir, stateDirectV6), []byte(v6+"\n"), 0600, -1, -1)
+		_ = os.Remove(filepath.Join(stateDir, stateFailedDirectV6))
 	} else if modeTag == "relay" {
-		_ = os.Remove(filepath.Join(stateDir, "direct-v6"))
+		_ = os.Remove(filepath.Join(stateDir, stateDirectV6))
 		if v6 != "" {
-			line := fmt.Sprintf("%d %s\n", time.Now().Unix(), v6)
-			_ = sys.WriteFileAtomic(filepath.Join(stateDir, "failed-direct-v6"), []byte(line), 0600, -1, -1)
+			if recordDirectFailure {
+				line := fmt.Sprintf("%d %s\n", time.Now().Unix(), v6)
+				_ = sys.WriteFileAtomic(filepath.Join(stateDir, stateFailedDirectV6), []byte(line), 0600, -1, -1)
+			}
 		} else {
-			_ = os.Remove(filepath.Join(stateDir, "failed-direct-v6"))
+			_ = os.Remove(filepath.Join(stateDir, stateFailedDirectV6))
 		}
 	}
-	_ = sys.WriteFileAtomic(filepath.Join(stateDir, "last-up"), []byte(strconv.FormatInt(time.Now().Unix(), 10)+"\n"), 0600, -1, -1)
+	writeStateTimestamp(stateDir, stateLastUp)
+	_ = os.Remove(filepath.Join(stateDir, stateLastUtun))
+}
+
+func selectUpModes(v6, relayEndpoint string, fromWatch, inCooldown bool) (modes []string, skippedDirect bool) {
+	if v6 != "" {
+		if fromWatch && relayEndpoint != "" && inCooldown {
+			skippedDirect = true
+		} else {
+			modes = append(modes, "direct")
+		}
+	}
+	if relayEndpoint != "" {
+		modes = append(modes, "relay")
+	}
+	return modes, skippedDirect
 }
 
 func hasTopSSHInclude(sshConfigPath string) bool {
@@ -470,6 +523,7 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 		switch cleanupMode {
 		case "drop":
 			_, _ = runEdgeCtl(cleanCtx, paths, "down")
+			recordUtunState(paths.StateDir, "down")
 			_ = os.Remove(paths.SSHFrag)
 		case "preserve":
 			if ctx.Err() == nil && fileExistsOrSymlink(paths.SSHFrag) {
@@ -512,16 +566,14 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 	}
 	armWatch = true
 
-	var modes []string
-	if v6 != "" {
-		modes = append(modes, "direct")
-	}
-	if env.WGRelayEndpoint != "" {
-		modes = append(modes, "relay")
-	}
+	inCooldown := opts.FromWatch && v6 != "" && inDirectCooldown(paths.StateDir, v6, time.Now())
+	modes, skippedDirect := selectUpModes(v6, env.WGRelayEndpoint, opts.FromWatch, inCooldown)
 	if len(modes) == 0 {
 		fmt.Fprintln(errOut, "错误：当前网络无可用公网 IPv6（且未配置 WG_RELAY_ENDPOINT 盲中继）")
 		return 1
+	}
+	if skippedDirect {
+		fmt.Fprintf(out, "提示：公网 IPv6（%s）处于直连冷却期内，跳过直连直接走盲中继\n", v6)
 	}
 
 	if !opts.FromWatch {
@@ -557,6 +609,11 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 
 		ctlOut, err := runEdgeCtl(ctx, paths, ctlCmd)
 		if err != nil {
+			if cleanupMode != "drop" {
+				if _, ok := sys.ActiveUtun(paths.NameFile(), paths.RunDir); !ok {
+					recordUtunState(paths.StateDir, "down")
+				}
+			}
 			if ctx.Err() != nil {
 				return 130
 			}
@@ -566,6 +623,7 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 		fields := strings.Fields(ctlOut)
 		if len(fields) < 2 || fields[1] != "existing" {
 			cleanupMode = "drop"
+			recordUtunState(paths.StateDir, "up")
 		}
 
 		fmt.Fprintf(out, "本地接口：%s\n", ctlOut)
@@ -636,7 +694,7 @@ Host %s
 	}
 	upOK = true
 
-	recordTunnelState(paths.StateDir, modeTag, v6)
+	recordTunnelState(paths.StateDir, modeTag, v6, !skippedDirect)
 	if !opts.FromWatch {
 		if err := EnableWatcher(ctx, paths); err != nil {
 			fmt.Fprintf(errOut, "警告：自愈守护 %s 启动失败：%v（隧道本身已就绪）\n", config.WatcherLabel, err)
@@ -679,7 +737,7 @@ func probeDirect(ctx context.Context, env *config.Env, regArgs string, isLast bo
 	} else if ctx.Err() != nil {
 		return "", false, false
 	} else {
-		fmt.Fprintf(errOut, "警告：直连补发上报失败，继续等待首轮握手回包（%d 秒）...\n", retryWait)
+		fmt.Fprintf(errOut, "警告：直连补发上报失败（%v），继续等待首轮握手回包（%d 秒）...\n", err, retryWait)
 	}
 	if r, pass := sys.PingCore(ctx, env.CoreWGIP, retryWait); pass {
 		return r, true, false
@@ -721,7 +779,7 @@ func CmdDown(ctx context.Context, paths config.Paths) int {
 
 	if needClear {
 		if env, err := config.LoadEnv(paths.EnvFile()); err == nil && env.ValidateEdge() == nil {
-			if sys.HasDefaultV4(ctx) || func() bool { _, ok := sys.DefaultV6Iface(ctx); return ok }() {
+			if _, hasRoute, err := sys.CheckDefaultRoute(ctx); err == nil && hasRoute {
 				fastCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 				remoteCmd := fmt.Sprintf("/usr/bin/sudo -n %s %s clear", config.RegisterBin, env.EdgeAlias)
 				_, _, _ = signalCore(fastCtx, env, remoteCmd, true, nil)
