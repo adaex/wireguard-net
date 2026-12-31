@@ -19,6 +19,14 @@ const (
 	defaultRetryDelay     = 5 * time.Second
 	defaultRetrySettle    = 500 * time.Millisecond
 	defaultDirectCooldown = 1800 * time.Second
+	defaultLANNotifyHint  = "已进入配置的内网，请检查网络模式"
+)
+
+var (
+	dadSteps    = defaultDADSteps
+	dadInterval = 500 * time.Millisecond
+	retryDelay  = defaultRetryDelay
+	retrySettle = defaultRetrySettle
 )
 
 // ReconcileHooks 允许 watcher 在自愈重试等待期间注入真实网络变更通知，
@@ -64,8 +72,8 @@ func Reconcile(ctx context.Context, paths config.Paths, reason string, detail st
 		}
 	}
 
-	// 1. 检测默认路由：离线立即清理失效 SSH 片段（ctx 取消时直接退出，绝不误判离线删片段）
-	v6Iface, hasRoute, err := sys.CheckDefaultRoute(ctx)
+	// 1. 检测默认路由：离线立即清理失效 SSH 片段（ctx 取消时直接退出，绝不误判离线删片段；离线保留内网提醒去重标）
+	v6Iface, hasRoute, err := checkDefaultRouteFn(ctx)
 	if err != nil {
 		return 0
 	}
@@ -81,19 +89,26 @@ func Reconcile(ctx context.Context, paths config.Paths, reason string, detail st
 		if ctx.Err() != nil {
 			return 0
 		}
-		rawV6 = sys.DetectOutboundV6()
-		if rawV6 != "" && config.MatchLANV6Prefix(rawV6, env.LANV6Prefix) {
-			_, hasUtun := sys.ActiveUtun(paths.NameFile(), paths.RunDir)
-			if fileExistsOrSymlink(paths.SSHFrag) || hasUtun {
-				logger.Printf("检测到内网 IPv6（%s），执行清理残留隧道与 SSH 片段", rawV6)
-				_ = runWatchUp(ctx, paths, logger)
-			} else {
-				logger.Printf("跳过（内网前缀：%s，无残留）", rawV6)
+		rawV6 = detectOutboundV6Fn()
+		if rawV6 != "" {
+			if config.MatchLANV6Prefix(rawV6, env.LANV6Prefix) {
+				_, hasUtun := sys.ActiveUtun(paths.NameFile(), paths.RunDir)
+				if fileExistsOrSymlink(paths.SSHFrag) || hasUtun {
+					logger.Printf("检测到内网 IPv6（%s），执行清理残留隧道与 SSH 片段", rawV6)
+					_ = runWatchUp(ctx, paths, logger)
+				} else {
+					logger.Printf("跳过（内网前缀：%s，无残留）", rawV6)
+				}
+				if ctx.Err() != nil {
+					return 0
+				}
+				notifyLANOnce(ctx, paths, env, logger)
+				return 0
 			}
-			return 0
-		}
-		if rawV6 != "" && config.IsGlobalIPv6(rawV6) {
-			v6 = rawV6
+			clearLANNotified(paths.StateDir)
+			if config.IsGlobalIPv6(rawV6) {
+				v6 = rawV6
+			}
 		}
 	}
 
@@ -122,7 +137,7 @@ func Reconcile(ctx context.Context, paths config.Paths, reason string, detail st
 				}
 			}
 			if canSkip {
-				if rtt, ok := sys.PingCore(ctx, coreIP, 1); ok {
+				if rtt, ok := pingCoreFn(ctx, coreIP, 1); ok {
 					logger.Printf("跳过（%s 健康，%s）", curMode, rtt)
 					return 0
 				}
@@ -163,6 +178,7 @@ func Reconcile(ctx context.Context, paths config.Paths, reason string, detail st
 			return 0
 		}
 		if rc == 3 {
+			notifyLANOnce(ctx, paths, env, logger)
 			logger.Printf("自愈收口（内网拦截，rc=3，耗时 %s）", elapsed)
 			return 0
 		}
@@ -170,7 +186,7 @@ func Reconcile(ctx context.Context, paths config.Paths, reason string, detail st
 			logger.Printf("自愈失败（rc=%d，耗时 %s）", rc, elapsed)
 			return rc
 		}
-		_, hasRoute, err := sys.CheckDefaultRoute(ctx)
+		_, hasRoute, err := checkDefaultRouteFn(ctx)
 		if err != nil {
 			return 0
 		}
@@ -178,8 +194,8 @@ func Reconcile(ctx context.Context, paths config.Paths, reason string, detail st
 			cleanStaleFrag(ctx, paths, coreIP, "中止重试", "当前无默认路由，离线", logger)
 			return 0
 		}
-		logger.Printf("首次自愈失败（rc=%d），最多 %ds 后重试一次...", rc, int(defaultRetryDelay.Seconds()))
-		early, canceled := waitRetryDelay(ctx, defaultRetryDelay, defaultRetrySettle, netChanged)
+		logger.Printf("首次自愈失败（rc=%d），最多 %ds 后重试一次...", rc, int(retryDelay.Seconds()))
+		early, canceled := waitRetryDelay(ctx, retryDelay, retrySettle, netChanged)
 		if canceled || ctx.Err() != nil {
 			return 0
 		}
@@ -188,7 +204,7 @@ func Reconcile(ctx context.Context, paths config.Paths, reason string, detail st
 		if early && consumeNetPending != nil {
 			consumeNetPending()
 		}
-		retryV6Iface, retryHasRoute, err := sys.CheckDefaultRoute(ctx)
+		retryV6Iface, retryHasRoute, err := checkDefaultRouteFn(ctx)
 		if err != nil {
 			return 0
 		}
@@ -209,6 +225,28 @@ func Reconcile(ctx context.Context, paths config.Paths, reason string, detail st
 		}
 	}
 	return rc
+}
+
+// notifyLANOnce 按「单次停留内网」去重发送桌面提醒：仅投递返回 nil 时落盘 lan-notified，失败记日志留待下次真实事件重试。
+func notifyLANOnce(ctx context.Context, paths config.Paths, env *config.Env, logger *sys.Logger) {
+	if ctx.Err() != nil || isLANNotified(paths.StateDir) {
+		return
+	}
+	hint := strings.TrimSpace(env.LANNotifyHint)
+	if hint == "" {
+		hint = defaultLANNotifyHint
+	}
+	if err := sendDesktopNotificationFn(ctx, "wireguard-net", hint); err != nil {
+		if ctx.Err() == nil {
+			logger.Printf("发送内网桌面提醒失败（留待下次重试）：%v", err)
+		}
+		return
+	}
+	if err := markLANNotified(paths.StateDir); err != nil {
+		logger.Printf("写入内网提醒去重标记失败：%v", err)
+		return
+	}
+	logger.Printf("已发送内网桌面提醒")
 }
 
 func drainNotify(ch <-chan struct{}) {
@@ -280,14 +318,14 @@ func runWatchUp(ctx context.Context, paths config.Paths, logger *sys.Logger) int
 }
 
 func waitV6DAD(ctx context.Context, iface string) {
-	for i := 0; i < defaultDADSteps; i++ {
-		if sys.HasUsableV6(ctx, iface) {
+	for i := 0; i < dadSteps; i++ {
+		if hasUsableV6Fn(ctx, iface) {
 			return
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(dadInterval):
 		}
 	}
 }
@@ -319,7 +357,7 @@ func cleanStaleFrag(ctx context.Context, paths config.Paths, coreIP, action, tri
 		logger.Printf("%s（%s，已清理失效 %s）", action, trigger, paths.SSHFrag)
 		return
 	}
-	_, hasRoute, err := sys.CheckDefaultRoute(ctx)
+	_, hasRoute, err := checkDefaultRouteFn(ctx)
 	if err != nil {
 		return
 	}
@@ -328,7 +366,7 @@ func cleanStaleFrag(ctx context.Context, paths config.Paths, coreIP, action, tri
 		logger.Printf("%s（%s，已清理失效 %s）", action, trigger, paths.SSHFrag)
 		return
 	}
-	_, ok := sys.PingCore(ctx, coreIP, 1)
+	_, ok := pingCoreFn(ctx, coreIP, 1)
 	if ctx.Err() != nil {
 		return
 	}

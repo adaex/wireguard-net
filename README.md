@@ -51,6 +51,15 @@ sudo wgn install edge \
   --relay-endpoint <中继IP:端口>
 ```
 
+`--signal-host` 与 `--signal-port` 为 edge 向 core 上报端点的必填信令参数（不可传 `none`）。若从旧版本原地升级且 `/etc/wireguard-net/env` 缺少信令字段，可先一次性补齐参数（保留现有密钥与 `wg0.conf`，无需重新配对）：
+
+```bash
+sudo wgn install edge \
+  --user <用户名> \
+  --signal-host <信令中转别名> \
+  --signal-port 12022
+```
+
 在 core 上完成配对：
 
 ```bash

@@ -141,17 +141,32 @@ func CodeSignAdHoc(ctx context.Context, binPath, identifier string) error {
 	return nil
 }
 
-// SendDesktopNotification 发送一条非阻塞 macOS 系统通知（失败静默忽略）。
-func SendDesktopNotification(title, message string) {
+// SendDesktopNotification 发送一条 macOS 系统通知（遵守 ctx 取消，最多等待 3 秒）。
+func SendDesktopNotification(ctx context.Context, title, message string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	escape := func(s string) string {
 		s = strings.ReplaceAll(s, `\`, `\\`)
 		s = strings.ReplaceAll(s, `"`, `\"`)
+		s = strings.ReplaceAll(s, "\r", " ")
+		s = strings.ReplaceAll(s, "\n", " ")
 		return s
 	}
 	script := fmt.Sprintf(`display notification "%s" with title "%s"`, escape(message), escape(title))
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	c, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	_, _ = RunCmd(ctx, nil, nil, "/usr/bin/osascript", "-e", script)
+	res, err := RunCmd(c, nil, nil, "/usr/bin/osascript", "-e", script)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if msg := strings.TrimSpace(res.Stderr); msg != "" {
+			return fmt.Errorf("osascript: %w (%s)", err, msg)
+		}
+		return fmt.Errorf("osascript: %w", err)
+	}
+	return nil
 }
 
 // XMLEscape 转义 plist XML 特殊字符。

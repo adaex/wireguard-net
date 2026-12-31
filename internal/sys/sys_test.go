@@ -172,6 +172,9 @@ func TestIsUtunOnlyKeysAndCheckDefaultRouteCanceled(t *testing.T) {
 	if v6, ok, err := CheckDefaultRoute(ctx); err == nil || ok || v6 != "" {
 		t.Fatalf("canceled ctx must return error without misreporting offline, got v6=%q ok=%v err=%v", v6, ok, err)
 	}
+	if err := SendDesktopNotification(ctx, "wireguard-net", "should not run"); err == nil {
+		t.Fatal("SendDesktopNotification must return error on canceled ctx without spawning osascript")
+	}
 }
 
 func TestRotatingWriterExternalRenameAndAppendLogLine(t *testing.T) {

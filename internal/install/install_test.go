@@ -57,3 +57,25 @@ func TestRewriteEdgeWGConfAndRenderCorePlist(t *testing.T) {
 		t.Fatalf("expected separate launchd log path in plist:\n%s", plist)
 	}
 }
+
+func TestParseEdgeFlagsSignalHostValidation(t *testing.T) {
+	for _, sentinel := range []string{"none", "NONE", "None"} {
+		if _, rc := parseEdgeFlags([]string{"--signal-host", sentinel}); rc != 2 {
+			t.Fatalf("expected --signal-host %q rejected with rc=2, got %d", sentinel, rc)
+		}
+	}
+	if _, rc := parseEdgeFlags([]string{"--signal-port", "none"}); rc != 2 {
+		t.Fatalf("expected --signal-port none rejected with rc=2, got %d", rc)
+	}
+	flags, rc := parseEdgeFlags([]string{"--signal-host", "relay-box", "--signal-port", "12022"})
+	if rc != 0 {
+		t.Fatalf("expected valid signal flags accepted, got rc=%d", rc)
+	}
+	env := &config.Env{}
+	for _, fn := range flags.overrides {
+		fn(env)
+	}
+	if env.SignalHost != "relay-box" || env.SignalPort != "12022" {
+		t.Fatalf("unexpected parsed signal env: %+v", env)
+	}
+}

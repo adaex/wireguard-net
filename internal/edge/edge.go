@@ -16,20 +16,6 @@ import (
 	"github.com/adaex/wireguard-net/internal/sys"
 )
 
-// SignalRoute 描述一条到达 core 的 SSH 信令通道。
-type SignalRoute struct {
-	Hop     string
-	DstHost string
-	DstPort string
-}
-
-func (r SignalRoute) Label() string {
-	if r.DstHost == "127.0.0.1" && r.DstPort != "" {
-		return r.Hop + ":" + r.DstPort
-	}
-	return r.Hop
-}
-
 // UpOptions 控制 CmdUp 的运行模式（前台 CLI 或后台 watcher 进程内调用）。
 type UpOptions struct {
 	FromWatch bool
@@ -37,6 +23,20 @@ type UpOptions struct {
 	Out       io.Writer
 	ErrOut    io.Writer
 }
+
+// 包级外部依赖钩子，仅在单测中覆写以完全隔离系统调用、launchd 与桌面通知。
+var (
+	checkDefaultRouteFn       = sys.CheckDefaultRoute
+	hasUsableV6Fn             = sys.HasUsableV6
+	detectOutboundV6Fn        = sys.DetectOutboundV6
+	pingCoreFn                = sys.PingCore
+	sendDesktopNotificationFn = sys.SendDesktopNotification
+	runEdgeCtlFn              = runEdgeCtl
+	signalCoreFn              = signalCore
+	enableWatcherFn           = EnableWatcher
+	launchdIsLoadedFn         = sys.LaunchdIsLoaded
+	bootoutLoadedFn           = sys.BootoutLoaded
+)
 
 func (o *UpOptions) out() io.Writer {
 	if o.Out != nil {
@@ -52,40 +52,11 @@ func (o *UpOptions) errOut() io.Writer {
 	return os.Stderr
 }
 
-// BuildSignalRoutes 根据 edge 配置组装有序信令候选链。
-func BuildSignalRoutes(env *config.Env, preferred *SignalRoute) []SignalRoute {
-	var routes []SignalRoute
-	addUnique := func(r SignalRoute) {
-		for _, exist := range routes {
-			if exist == r {
-				return
-			}
-		}
-		routes = append(routes, r)
-	}
-	if preferred != nil && preferred.Hop != "" {
-		addUnique(*preferred)
-	}
-	if env.SignalHost != "" && env.SignalPort != "" && env.SignalPort != "none" {
-		addUnique(SignalRoute{
-			Hop:     env.SignalHost,
-			DstHost: "127.0.0.1",
-			DstPort: env.SignalPort,
-		})
-	}
-	if env.CoreLANIP != "" && env.SignalJumps != "" {
-		for _, jump := range strings.Fields(env.SignalJumps) {
-			addUnique(SignalRoute{
-				Hop:     jump,
-				DstHost: env.CoreLANIP,
-				DstPort: "22",
-			})
-		}
-	}
-	return routes
+func signalLabel(env *config.Env) string {
+	return env.SignalHost + ":" + env.SignalPort
 }
 
-func sshCoreVia(ctx context.Context, env *config.Env, route SignalRoute, remoteCmd string, fast bool) (*sys.CmdResult, error) {
+func sshCore(ctx context.Context, env *config.Env, remoteCmd string, fast bool) (*sys.CmdResult, error) {
 	var sshOpts []string
 	if fast {
 		sshOpts = []string{
@@ -108,16 +79,16 @@ func sshCoreVia(ctx context.Context, env *config.Env, route SignalRoute, remoteC
 			"-o", "ControlPath=none",
 		}
 	}
-	proxyCmd := fmt.Sprintf("/usr/bin/ssh %s -W %s:%s %s", strings.Join(sshOpts, " "), route.DstHost, route.DstPort, route.Hop)
-	target := route.DstHost
+	proxyCmd := fmt.Sprintf("/usr/bin/ssh %s -W 127.0.0.1:%s %s", strings.Join(sshOpts, " "), env.SignalPort, env.SignalHost)
+	target := "127.0.0.1"
 	if env.CoreUser != "" {
-		target = env.CoreUser + "@" + route.DstHost
+		target = env.CoreUser + "@127.0.0.1"
 	}
 
 	args := append([]string{}, sshOpts...)
 	args = append(args,
 		"-o", "ProxyCommand="+proxyCmd,
-		"-p", route.DstPort,
+		"-p", env.SignalPort,
 		"-o", "HostKeyAlias="+env.CoreSSHHost,
 		target,
 		remoteCmd,
@@ -147,34 +118,28 @@ func summarizeSSHError(stderr string, runErr error) string {
 	return "unknown error"
 }
 
-func signalCore(ctx context.Context, env *config.Env, remoteCmd string, fast bool, preferred *SignalRoute) (out string, used *SignalRoute, err error) {
-	routes := BuildSignalRoutes(env, preferred)
-	if len(routes) == 0 {
-		return "", nil, fmt.Errorf("未配置可用信令路由")
+func signalCore(ctx context.Context, env *config.Env, remoteCmd string, fast bool) (string, error) {
+	if env.SignalHost == "" || env.SignalPort == "" {
+		return "", fmt.Errorf("未配置可用信令通道")
 	}
-	var failures []string
-	for _, r := range routes {
-		res, runErr := sshCoreVia(ctx, env, r, remoteCmd, fast)
-		if fast {
-			return strings.TrimSpace(res.Stdout), &r, runErr
-		}
-		if runErr == nil {
-			rCopy := r
-			return strings.TrimSpace(res.Stdout), &rCopy, nil
-		}
-		if ctx.Err() != nil {
-			return "", nil, ctx.Err()
-		}
-		if res.ExitCode != 255 {
-			msg := strings.TrimSpace(res.Stderr)
-			if msg == "" {
-				msg = runErr.Error()
-			}
-			return "", nil, fmt.Errorf("%s", msg)
-		}
-		failures = append(failures, fmt.Sprintf("%s: %s", r.Label(), summarizeSSHError(res.Stderr, runErr)))
+	res, runErr := sshCore(ctx, env, remoteCmd, fast)
+	if fast {
+		return strings.TrimSpace(res.Stdout), runErr
 	}
-	return "", nil, fmt.Errorf("全部信令通道不可达（%s）", strings.Join(failures, "; "))
+	if runErr == nil {
+		return strings.TrimSpace(res.Stdout), nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if res.ExitCode != 255 {
+		msg := strings.TrimSpace(res.Stderr)
+		if msg == "" {
+			msg = runErr.Error()
+		}
+		return "", fmt.Errorf("%s", msg)
+	}
+	return "", fmt.Errorf("信令通道不可达（%s: %s）", signalLabel(env), summarizeSSHError(res.Stderr, runErr))
 }
 
 func buildRegisterRemoteCmd(env *config.Env, regArgs string) string {
@@ -258,11 +223,32 @@ const (
 	stateFailedDirectV6 = "failed-direct-v6"
 	stateLastUp         = "last-up"
 	stateLastUtun       = "last-utun"
+	stateLANNotified    = "lan-notified"
 )
+
+func lanNotifiedPath(stateDir string) string {
+	return filepath.Join(stateDir, stateLANNotified)
+}
+
+func isLANNotified(stateDir string) bool {
+	_, err := os.Stat(lanNotifiedPath(stateDir))
+	return err == nil
+}
+
+func clearLANNotified(stateDir string) {
+	_ = os.Remove(lanNotifiedPath(stateDir))
+}
+
+func markLANNotified(stateDir string) error {
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		return err
+	}
+	return sys.WriteFileAtomic(lanNotifiedPath(stateDir), []byte(strconv.FormatInt(time.Now().Unix(), 10)+"\n"), 0600, -1, -1)
+}
 
 func disableWatcher(ctx context.Context, paths config.Paths, stopService bool) {
 	if stopService {
-		_ = sys.BootoutLoaded(ctx, watcherDomain()+"/"+config.WatcherLabel)
+		_ = bootoutLoadedFn(ctx, watcherDomain()+"/"+config.WatcherLabel)
 	}
 	_ = os.Remove(paths.WatcherPlist)
 	for _, name := range []string{stateDirectV6, stateFailedDirectV6, stateLastUp, stateLastUtun} {
@@ -298,6 +284,7 @@ func recordTunnelState(stateDir, modeTag, v6 string, recordDirectFailure bool) {
 	}
 	writeStateTimestamp(stateDir, stateLastUp)
 	_ = os.Remove(filepath.Join(stateDir, stateLastUtun))
+	clearLANNotified(stateDir)
 }
 
 func selectUpModes(v6, relayEndpoint string, fromWatch, inCooldown bool) (modes []string, skippedDirect bool) {
@@ -373,7 +360,7 @@ func extractWGTransfer(wgOut string) string {
 }
 
 func wgTransferNote(ctx context.Context, paths config.Paths) string {
-	out, err := runEdgeCtl(ctx, paths, "status")
+	out, err := runEdgeCtlFn(ctx, paths, "status")
 	if err != nil {
 		return ""
 	}
@@ -512,7 +499,6 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 
 	upOK := false
 	cleanupMode := "frag" // frag | drop | preserve
-	armWatch := false
 
 	defer func() {
 		if upOK {
@@ -522,49 +508,40 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 		defer cancel()
 		switch cleanupMode {
 		case "drop":
-			_, _ = runEdgeCtl(cleanCtx, paths, "down")
+			_, _ = runEdgeCtlFn(cleanCtx, paths, "down")
 			recordUtunState(paths.StateDir, "down")
 			_ = os.Remove(paths.SSHFrag)
 		case "preserve":
 			if ctx.Err() == nil && fileExistsOrSymlink(paths.SSHFrag) {
-				if _, ok := sys.PingCore(cleanCtx, env.CoreWGIP, 1); !ok {
+				if _, ok := pingCoreFn(cleanCtx, env.CoreWGIP, 1); !ok {
 					_ = os.Remove(paths.SSHFrag)
 				}
 			}
 		default:
 			_ = os.Remove(paths.SSHFrag)
 		}
-		if armWatch && !opts.FromWatch && ctx.Err() == nil {
-			_ = EnableWatcher(cleanCtx, paths)
-		}
 	}()
 
 	// 1. 探测内核出站 IPv6
 	//    - 若命中 LAN_V6_PREFIX：判定处于同一内网，清残留隧道与 SSH 片段并退 3
 	//    - 若是其他非公网 IPv6（如普通家用 ULA）：不拦停，置空跳过直连改走盲中继
-	rawV6 := sys.DetectOutboundV6()
+	rawV6 := detectOutboundV6Fn()
 	if rawV6 != "" && config.MatchLANV6Prefix(rawV6, env.LANV6Prefix) {
 		_, hasUtun := sys.ActiveUtun(paths.NameFile(), paths.RunDir)
-		hasFrag := fileExistsOrSymlink(paths.SSHFrag)
 		if hasUtun {
 			cleanupMode = "drop"
 		}
 		fmt.Fprintf(errOut, "错误：检测到内网 IPv6 地址（%s，命中 LAN_V6_PREFIX），已取消启动\n", rawV6)
-		if opts.FromWatch && (hasUtun || hasFrag) {
-			hint := env.LANNotifyHint
-			if hint == "" {
-				hint = fmt.Sprintf("检测到内网环境（%s），已清理残留隧道", rawV6)
-			}
-			sys.SendDesktopNotification("wireguard-net", hint)
-		}
 		return 3
+	}
+	if rawV6 != "" && ctx.Err() == nil {
+		clearLANNotified(paths.StateDir)
 	}
 
 	v6 := ""
 	if rawV6 != "" && config.IsGlobalIPv6(rawV6) {
 		v6 = rawV6
 	}
-	armWatch = true
 
 	inCooldown := opts.FromWatch && v6 != "" && inDirectCooldown(paths.StateDir, v6, time.Now())
 	modes, skippedDirect := selectUpModes(v6, env.WGRelayEndpoint, opts.FromWatch, inCooldown)
@@ -586,7 +563,6 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 	}
 
 	// 2. 依次尝试直连 -> 盲中继
-	var lastRoute *SignalRoute
 	var modeUsed, modeTag, rtt string
 
 	for idx, mode := range modes {
@@ -607,7 +583,7 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 			label = "中继"
 		}
 
-		ctlOut, err := runEdgeCtl(ctx, paths, ctlCmd)
+		ctlOut, err := runEdgeCtlFn(ctx, paths, ctlCmd)
 		if err != nil {
 			if cleanupMode != "drop" {
 				if _, ok := sys.ActiveUtun(paths.NameFile(), paths.RunDir); !ok {
@@ -630,7 +606,7 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 		fmt.Fprintf(out, "上报端点：%s -> %s\n", env.EdgeAlias, epDesc)
 
 		remoteCmd := buildRegisterRemoteCmd(env, regArgs)
-		regOut, usedRoute, err := signalCore(ctx, env, remoteCmd, false, lastRoute)
+		regOut, err := signalCoreFn(ctx, env, remoteCmd, false)
 		if err != nil {
 			if ctx.Err() != nil {
 				return 130
@@ -638,17 +614,16 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 			fmt.Fprintf(errOut, "错误：向 %s 上报%s端点失败：%v\n", env.CoreSSHHost, label, err)
 			return 1
 		}
-		lastRoute = usedRoute
 		// 对端 peer 已重建，旧会话失效；后续任何异常均清理接口与片段
 		cleanupMode = "drop"
-		printCoreReply(out, regOut, usedRoute)
+		printCoreReply(out, env, regOut)
 
 		var probeRTT string
 		var ok, fatal bool
 		if mode == "direct" {
-			probeRTT, ok, fatal = probeDirect(ctx, env, regArgs, isLast, &lastRoute, out, errOut)
+			probeRTT, ok, fatal = probeDirect(ctx, env, regArgs, isLast, out, errOut)
 		} else {
-			probeRTT, ok = sys.PingCore(ctx, env.CoreWGIP, 5)
+			probeRTT, ok = pingCoreFn(ctx, env.CoreWGIP, 5)
 		}
 		if ok {
 			rtt = probeRTT
@@ -674,7 +649,10 @@ func CmdUp(ctx context.Context, paths config.Paths, opts UpOptions) int {
 		return 1
 	}
 
-	// 3. 隧道确认连通后，原子写入静态 SSH 片段
+	// 3. 隧道确认连通后，原子写入静态 SSH 片段（提交前再核验取消状态，避免最后一次 ping 与写片段之间被 Ctrl-C 误走成功分支）
+	if ctx.Err() != nil {
+		return 130
+	}
 	fragContent := fmt.Sprintf(`# 由 wireguard-net up 生成，wireguard-net down 删除
 # wireguard-net-mode: %s
 Host %s
@@ -688,6 +666,9 @@ Host %s
 		fmt.Fprintf(errOut, "错误：创建 SSH 目录失败：%v\n", err)
 		return 1
 	}
+	if ctx.Err() != nil {
+		return 130
+	}
 	if err := sys.WriteFileAtomic(paths.SSHFrag, []byte(fragContent), 0600, -1, -1); err != nil {
 		fmt.Fprintf(errOut, "错误：写入 %s 失败：%v\n", paths.SSHFrag, err)
 		return 1
@@ -696,7 +677,7 @@ Host %s
 
 	recordTunnelState(paths.StateDir, modeTag, v6, !skippedDirect)
 	if !opts.FromWatch {
-		if err := EnableWatcher(ctx, paths); err != nil {
+		if err := enableWatcherFn(ctx, paths); err != nil {
 			fmt.Fprintf(errOut, "警告：自愈守护 %s 启动失败：%v（隧道本身已就绪）\n", config.WatcherLabel, err)
 		}
 		if !hasTopSSHInclude(paths.SSHConfig) {
@@ -708,16 +689,12 @@ Host %s
 	return 0
 }
 
-func printCoreReply(out io.Writer, regOut string, route *SignalRoute) {
-	if route != nil && route.Hop != "" {
-		fmt.Fprintf(out, "对端响应（经 %s）：%s\n", route.Label(), regOut)
-	} else {
-		fmt.Fprintf(out, "对端响应：%s\n", regOut)
-	}
+func printCoreReply(out io.Writer, env *config.Env, regOut string) {
+	fmt.Fprintf(out, "对端响应（经 %s）：%s\n", signalLabel(env), regOut)
 }
 
-func probeDirect(ctx context.Context, env *config.Env, regArgs string, isLast bool, lastRoute **SignalRoute, out, errOut io.Writer) (rtt string, ok bool, fatal bool) {
-	if r, pass := sys.PingCore(ctx, env.CoreWGIP, 1); pass {
+func probeDirect(ctx context.Context, env *config.Env, regArgs string, isLast bool, out, errOut io.Writer) (rtt string, ok bool, fatal bool) {
+	if r, pass := pingCoreFn(ctx, env.CoreWGIP, 1); pass {
 		return r, true, false
 	}
 	if ctx.Err() != nil {
@@ -730,16 +707,15 @@ func probeDirect(ctx context.Context, env *config.Env, regArgs string, isLast bo
 	fmt.Fprintf(errOut, "提示：直连首轮 1 秒未收到 %s 回包，补发一次端点注册重试...\n", env.CoreWGIP)
 	regOK := false
 	remoteCmd := buildRegisterRemoteCmd(env, regArgs)
-	if regOut, used, err := signalCore(ctx, env, remoteCmd, false, *lastRoute); err == nil {
+	if regOut, err := signalCoreFn(ctx, env, remoteCmd, false); err == nil {
 		regOK = true
-		*lastRoute = used
-		printCoreReply(out, regOut, used)
+		printCoreReply(out, env, regOut)
 	} else if ctx.Err() != nil {
 		return "", false, false
 	} else {
 		fmt.Fprintf(errOut, "警告：直连补发上报失败（%v），继续等待首轮握手回包（%d 秒）...\n", err, retryWait)
 	}
-	if r, pass := sys.PingCore(ctx, env.CoreWGIP, retryWait); pass {
+	if r, pass := pingCoreFn(ctx, env.CoreWGIP, retryWait); pass {
 		return r, true, false
 	}
 	if ctx.Err() != nil {
@@ -755,7 +731,7 @@ func probeDirect(ctx context.Context, env *config.Env, regArgs string, isLast bo
 // CmdDown 关闭 edge 隧道、停自愈守护并尽力清理对端保活。
 func CmdDown(ctx context.Context, paths config.Paths) int {
 	_, hasUtun := sys.ActiveUtun(paths.NameFile(), paths.RunDir)
-	watcherLoaded := sys.LaunchdIsLoaded(ctx, watcherDomain()+"/"+config.WatcherLabel)
+	watcherLoaded := launchdIsLoadedFn(ctx, watcherDomain()+"/"+config.WatcherLabel)
 	needClear := hasUtun ||
 		fileExistsOrSymlink(paths.SSHFrag) ||
 		fileExistsOrSymlink(paths.WatcherPlist) ||
@@ -769,9 +745,10 @@ func CmdDown(ctx context.Context, paths config.Paths) int {
 		return 1
 	}
 	defer lock.Release()
+	clearLANNotified(paths.StateDir)
 	_ = os.Remove(paths.SSHFrag)
 
-	ctlOut, err := runEdgeCtl(ctx, paths, "down")
+	ctlOut, err := runEdgeCtlFn(ctx, paths, "down")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "错误：关闭本地接口失败：%v\n", err)
 		return 1
@@ -779,10 +756,10 @@ func CmdDown(ctx context.Context, paths config.Paths) int {
 
 	if needClear {
 		if env, err := config.LoadEnv(paths.EnvFile()); err == nil && env.ValidateEdge() == nil {
-			if _, hasRoute, err := sys.CheckDefaultRoute(ctx); err == nil && hasRoute {
+			if _, hasRoute, err := checkDefaultRouteFn(ctx); err == nil && hasRoute {
 				fastCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 				remoteCmd := fmt.Sprintf("/usr/bin/sudo -n %s %s clear", config.RegisterBin, env.EdgeAlias)
-				_, _, _ = signalCore(fastCtx, env, remoteCmd, true, nil)
+				_, _ = signalCoreFn(fastCtx, env, remoteCmd, true)
 				cancel()
 			}
 		}

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -92,8 +93,6 @@ func TestEnvRoundTrip(t *testing.T) {
 		EdgeListenPort:  51820,
 		SignalHost:      "relay-box",
 		SignalPort:      "12022",
-		SignalJumps:     "jump1 jump2",
-		CoreLANIP:       "10.0.0.10",
 		WGRelayEndpoint: "203.0.113.10:13345",
 		LANV6Prefix:     "fd00:abcd:",
 		EdgeAddrDir:     ".ssh/edge-addr",
@@ -106,21 +105,78 @@ func TestEnvRoundTrip(t *testing.T) {
 	if err := badSameIP.ValidateEdge(); err == nil {
 		t.Fatal("expected error when CoreWGIP equals edge LocalIP")
 	}
-	badJumps := *edgeEnv
-	badJumps.CoreLANIP = ""
-	badJumps.SignalJumps = "jump;evil"
-	if err := badJumps.ValidateEdge(); err == nil {
-		t.Fatal("expected invalid SignalJumps rejected even without CoreLANIP")
+	badPortNone := *edgeEnv
+	badPortNone.SignalPort = "none"
+	if err := badPortNone.ValidateEdge(); err == nil {
+		t.Fatal("expected SignalPort=none rejected")
 	}
-	if err := os.WriteFile(p, []byte(FormatEnv(edgeEnv)), 0644); err != nil {
+	for _, sentinel := range []string{"none", "NONE", "None"} {
+		badHostNone := *edgeEnv
+		badHostNone.SignalHost = sentinel
+		err := badHostNone.ValidateEdge()
+		if err == nil || !strings.Contains(err.Error(), "none") {
+			t.Fatalf("expected SignalHost=%q rejected with explicit none hint, got %v", sentinel, err)
+		}
+	}
+	missingSignalHost := *edgeEnv
+	missingSignalHost.SignalHost = ""
+	if err := missingSignalHost.ValidateEdge(); err == nil {
+		t.Fatal("expected missing SignalHost rejected")
+	}
+	missingSignalPort := *edgeEnv
+	missingSignalPort.SignalPort = ""
+	if err := missingSignalPort.ValidateEdge(); err == nil {
+		t.Fatal("expected missing SignalPort rejected")
+	}
+	// 仅有旧 RELAY_HOST / RELAY_PORT（缺少 SIGNAL_HOST / SIGNAL_PORT）必须被拒绝且不落盘旧键
+	legacyOnly := strings.Join([]string{
+		`WG_ROLE="edge"`,
+		`EDGE_ALIAS="laptop1"`,
+		`WG_ADDR="172.31.250.3/24"`,
+		`WG_SUBNET="172.31.250.0/24"`,
+		`CORE_WG_IP="172.31.250.1"`,
+		`CORE_SSH_HOST="home-core"`,
+		`RELAY_HOST="old-relay"`,
+		`RELAY_PORT="12022"`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(p, []byte(legacyOnly), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gotLegacyOnly, err := LoadEnv(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotLegacyOnly.SignalHost != "" || gotLegacyOnly.SignalPort != "" {
+		t.Fatalf("legacy RELAY_* must not populate SIGNAL_*: %+v", gotLegacyOnly)
+	}
+	if err := gotLegacyOnly.ValidateEdge(); err == nil {
+		t.Fatal("env with only legacy RELAY_HOST/RELAY_PORT must fail ValidateEdge")
+	}
+	// 旧字段与新字段并存时保留新值，并在 FormatEnv 后剥离全部旧键
+	legacyMixed := FormatEnv(edgeEnv) +
+		"RELAY_HOST=\"old-relay\"\nRELAY_PORT=\"22222\"\n" +
+		"SIGNAL_JUMPS=\"jump1 jump2\"\nCORE_LAN_IP=\"10.0.0.10\"\n"
+	if err := os.WriteFile(p, []byte(legacyMixed), 0644); err != nil {
 		t.Fatal(err)
 	}
 	gotEdge, err := LoadEnv(p)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if gotEdge.SignalHost != "relay-box" || gotEdge.SignalPort != "12022" {
+		t.Fatalf("expected SIGNAL_* preserved over legacy RELAY_*, got host=%q port=%q", gotEdge.SignalHost, gotEdge.SignalPort)
+	}
 	if gotEdge.CoreSSHHost != "home-core" || gotEdge.LANV6Prefix != "fd00:abcd:" || gotEdge.EdgeAddrDir != ".ssh/edge-addr" {
 		t.Fatalf("edge roundtrip mismatch: %+v", gotEdge)
+	}
+	if err := gotEdge.ValidateEdge(); err != nil {
+		t.Fatalf("legacy extra keys must not break ValidateEdge: %v", err)
+	}
+	formatted := FormatEnv(gotEdge)
+	for _, deprecated := range []string{"RELAY_HOST", "RELAY_PORT", "SIGNAL_JUMPS", "CORE_LAN_IP"} {
+		if strings.Contains(formatted, deprecated) {
+			t.Fatalf("deprecated key %s must be stripped by FormatEnv:\n%s", deprecated, formatted)
+		}
 	}
 }
 

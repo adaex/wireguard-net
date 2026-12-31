@@ -66,9 +66,7 @@ type Env struct {
 	CoreUser        string
 	EdgeListenPort  int
 	SignalHost      string
-	SignalPort      string // 数字端口或 "none" 或 ""
-	SignalJumps     string // 空格分隔跳板别名
-	CoreLANIP       string
+	SignalPort      string // 反向 SSH 端口（1-65535）
 	WGRelayEndpoint string // IPv4:port
 	IdleTimeout     int    // core 离线止损秒数（默认 3600）
 	SocksPort       int    // core 可选 microsocks 监听端口（仅绑定 WG 本地 IP）
@@ -236,6 +234,17 @@ func IsValidPort(p int) bool         { return p >= 1 && p <= 65535 }
 func IsValidPortStr(s string) bool   { p, err := parseStrictPort(s); return err == nil && IsValidPort(p) }
 func IsValidMTU(m int) bool          { return m >= 576 && m <= 9000 }
 
+// ValidateSignalHost 校验信令主机名：必填且必须为安全标识符，显式拒绝旧版本哨兵值 none。
+func ValidateSignalHost(s string) error {
+	if strings.EqualFold(s, "none") {
+		return errors.New("信令主机 SIGNAL_HOST 为必填项，不可使用 none")
+	}
+	if !IsSafeIdent(s) {
+		return fmt.Errorf("SIGNAL_HOST 非法：%q", s)
+	}
+	return nil
+}
+
 func parseStrictPort(s string) (int, error) {
 	if s == "" || s[0] < '1' || s[0] > '9' {
 		return 0, errors.New("invalid port")
@@ -285,23 +294,6 @@ func IsGlobalIPv6(s string) bool {
 	}
 	b := addr.As16()
 	return b[0]&0xe0 == 0x20
-}
-
-// IsValidSignalJumps 校验空格分隔的跳板别名列表。
-func IsValidSignalJumps(s string) bool {
-	if s == "" || strings.ContainsAny(s, "\r\n\t") {
-		return false
-	}
-	fields := strings.Fields(s)
-	if len(fields) == 0 {
-		return false
-	}
-	for _, f := range fields {
-		if !IsSafeIdent(f) {
-			return false
-		}
-	}
-	return true
 }
 
 // IsValidRelDir 校验相对安全子目录（禁止绝对路径、.. 与 shell 特殊字符）。
@@ -432,8 +424,6 @@ func LoadEnv(path string) (*Env, error) {
 		CoreUser:        kv["CORE_USER"],
 		SignalHost:      kv["SIGNAL_HOST"],
 		SignalPort:      kv["SIGNAL_PORT"],
-		SignalJumps:     kv["SIGNAL_JUMPS"],
-		CoreLANIP:       kv["CORE_LAN_IP"],
 		WGRelayEndpoint: kv["WG_RELAY_ENDPOINT"],
 		SocksBin:        kv["SOCKS_BIN"],
 		LANV6Prefix:     kv["LAN_V6_PREFIX"],
@@ -463,14 +453,6 @@ func LoadEnv(path string) (*Env, error) {
 		if n, err := parseStrictPort(v); err == nil {
 			env.SocksPort = n
 		}
-	}
-
-	// 兼容旧字段名（平滑迁移时可直接承接）
-	if env.SignalHost == "" && kv["RELAY_HOST"] != "" {
-		env.SignalHost = kv["RELAY_HOST"]
-	}
-	if env.SignalPort == "" && kv["RELAY_PORT"] != "" {
-		env.SignalPort = kv["RELAY_PORT"]
 	}
 
 	if env.WGSubnet == "" {
@@ -523,8 +505,6 @@ func FormatEnv(e *Env) string {
 	}
 	writeKV("SIGNAL_HOST", e.SignalHost)
 	writeKV("SIGNAL_PORT", e.SignalPort)
-	writeKV("SIGNAL_JUMPS", e.SignalJumps)
-	writeKV("CORE_LAN_IP", e.CoreLANIP)
 	writeKV("WG_RELAY_ENDPOINT", e.WGRelayEndpoint)
 	writeKV("LAN_V6_PREFIX", e.LANV6Prefix)
 	writeKV("LAN_NOTIFY_HINT", e.LANNotifyHint)
@@ -558,20 +538,16 @@ func (e *Env) ValidateEdge() error {
 	if !IsValidPort(e.EdgeListenPort) {
 		return fmt.Errorf("EDGE_LISTEN_PORT 非法：%d", e.EdgeListenPort)
 	}
-	if e.SignalHost != "" && !IsSafeIdent(e.SignalHost) {
-		return fmt.Errorf("SIGNAL_HOST 非法：%q", e.SignalHost)
+	if e.SignalHost != "" {
+		if err := ValidateSignalHost(e.SignalHost); err != nil {
+			return err
+		}
 	}
-	if e.SignalPort != "" && e.SignalPort != "none" && !IsValidPortStr(e.SignalPort) {
+	if e.SignalPort != "" && !IsValidPortStr(e.SignalPort) {
 		return fmt.Errorf("SIGNAL_PORT 非法：%q", e.SignalPort)
 	}
 	if e.WGRelayEndpoint != "" && !IsValidIPv4Endpoint(e.WGRelayEndpoint) {
 		return fmt.Errorf("WG_RELAY_ENDPOINT 非法：%q", e.WGRelayEndpoint)
-	}
-	if e.SignalJumps != "" && !IsValidSignalJumps(e.SignalJumps) {
-		return fmt.Errorf("SIGNAL_JUMPS 非法：%q", e.SignalJumps)
-	}
-	if e.CoreLANIP != "" && !IsValidIPv4(e.CoreLANIP) {
-		return fmt.Errorf("CORE_LAN_IP 非法：%q", e.CoreLANIP)
 	}
 	if e.LANV6Prefix != "" && !IsValidLANV6Prefixes(e.LANV6Prefix) {
 		return fmt.Errorf("LAN_V6_PREFIX 非法：%q", e.LANV6Prefix)
@@ -579,10 +555,8 @@ func (e *Env) ValidateEdge() error {
 	if e.EdgeAddrDir != "" && !IsValidRelDir(e.EdgeAddrDir) {
 		return fmt.Errorf("EDGE_ADDR_DIR 非法：%q", e.EdgeAddrDir)
 	}
-	hasReverseSignal := e.SignalHost != "" && e.SignalPort != "" && e.SignalPort != "none"
-	hasJumpSignal := e.CoreLANIP != "" && e.SignalJumps != ""
-	if !hasReverseSignal && !hasJumpSignal {
-		return errors.New("缺少向 core 上报端点的信令路径（需配置 SIGNAL_HOST/SIGNAL_PORT 或 CORE_LAN_IP/SIGNAL_JUMPS）")
+	if e.SignalHost == "" || e.SignalPort == "" {
+		return errors.New("缺少向 core 上报端点的信令路径（需配置 SIGNAL_HOST 与 SIGNAL_PORT）")
 	}
 	return nil
 }

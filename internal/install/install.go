@@ -70,19 +70,17 @@ func printUsage() {
       --alias <名>                    本机 peer 别名
       --ip <ipv4[/prefix]>            本机虚拟 IPv4
       --core-pub <公钥>               core 公钥
+      --signal-host <别名>            反向 SSH 所在中转机别名（原地升级可覆盖）
+      --signal-port <port>            反向 SSH 端口（原地升级可覆盖）
     可选 / 原地升级可独立覆盖（传 none 清空可选项）：
       --subnet <cidr>                 WireGuard 私网子网（默认按 --ip 自动推导）
       --mtu <数值>                    接口 MTU（默认 1280）
       --core-ssh-host <别名>          写入 ~/.ssh/wireguard-net.conf 的 Host 别名（默认 wg-core）
       --core-wg-ip <ipv4>             core 虚拟 IPv4（默认 172.31.250.1）
       --core-user <用户名>            SSH 登录 core 的用户名
-      --signal-host <别名|none>       反向 SSH 所在中转机别名
-      --signal-port <port|none>       反向 SSH 端口
-      --signal-jumps <列表|none>      空格分隔备用跳板别名
-      --core-lan-ip <ipv4|none>       备用跳板转发目标 IP
       --relay-endpoint <ip:port|none> UDP 盲中继端点
       --lan-v6-prefix <前缀|none>     内网 IPv6 前缀（命中时拦截退 3）
-      --lan-notify-hint <文案|none>   内网清理残留时的桌面通知文案
+      --lan-notify-hint <文案|none>   命中内网前缀时的桌面通知文案
       --edge-addr-dir <相对目录|none> 注册成功后顺手清理 core 上对应目录/<alias>
       --user <用户名>                 授权 sudoers 与 watcher 的非 root 用户名
 
@@ -766,6 +764,64 @@ func cmdRemovePeer(paths config.Paths, args []string) int {
 	})
 }
 
+type edgeFlags struct {
+	alias       string
+	edgeIP      string
+	corePub     string
+	coreWGIPSet bool
+	userArg     string
+	overrides   []func(*config.Env)
+}
+
+func parseEdgeFlags(args []string) (edgeFlags, int) {
+	var f edgeFlags
+	rc := parseOptionFlags(args, map[string]func(string) error{
+		"--alias":    func(v string) error { f.alias = v; return nil },
+		"--ip":       func(v string) error { f.edgeIP = v; return nil },
+		"--core-pub": func(v string) error { f.corePub = v; return nil },
+		"--subnet": optString("--subnet", false, config.IsValidCIDR4, func(v string) {
+			f.overrides = append(f.overrides, func(e *config.Env) { e.WGSubnet = v })
+		}),
+		"--mtu": optMTU(func(n int) {
+			f.overrides = append(f.overrides, func(e *config.Env) { e.WGMTU = n })
+		}),
+		"--core-ssh-host": optString("--core-ssh-host", false, config.IsSafeIdent, func(v string) {
+			f.overrides = append(f.overrides, func(e *config.Env) { e.CoreSSHHost = v })
+		}),
+		"--core-wg-ip": optString("--core-wg-ip", false, config.IsValidIPv4, func(v string) {
+			f.coreWGIPSet = true
+			f.overrides = append(f.overrides, func(e *config.Env) { e.CoreWGIP = v })
+		}),
+		"--core-user": optString("--core-user", true, config.IsSafeIdent, func(v string) {
+			f.overrides = append(f.overrides, func(e *config.Env) { e.CoreUser = v })
+		}),
+		"--signal-host": func(v string) error {
+			if err := config.ValidateSignalHost(v); err != nil {
+				return fmt.Errorf("--signal-host 无效：%w", err)
+			}
+			f.overrides = append(f.overrides, func(e *config.Env) { e.SignalHost = v })
+			return nil
+		},
+		"--signal-port": optString("--signal-port", false, config.IsValidPortStr, func(v string) {
+			f.overrides = append(f.overrides, func(e *config.Env) { e.SignalPort = v })
+		}),
+		"--relay-endpoint": optString("--relay-endpoint", true, config.IsValidIPv4Endpoint, func(v string) {
+			f.overrides = append(f.overrides, func(e *config.Env) { e.WGRelayEndpoint = v })
+		}),
+		"--lan-v6-prefix": optString("--lan-v6-prefix", true, config.IsValidLANV6Prefixes, func(v string) {
+			f.overrides = append(f.overrides, func(e *config.Env) { e.LANV6Prefix = v })
+		}),
+		"--lan-notify-hint": optString("--lan-notify-hint", true, nil, func(v string) {
+			f.overrides = append(f.overrides, func(e *config.Env) { e.LANNotifyHint = v })
+		}),
+		"--edge-addr-dir": optString("--edge-addr-dir", true, config.IsValidRelDir, func(v string) {
+			f.overrides = append(f.overrides, func(e *config.Env) { e.EdgeAddrDir = v })
+		}),
+		"--user": func(v string) error { f.userArg = v; return nil },
+	})
+	return f, rc
+}
+
 func cmdEdge(paths config.Paths, args []string) int {
 	wgSrc, wggoSrc, err := checkUpstreamDeps()
 	if err != nil {
@@ -773,65 +829,12 @@ func cmdEdge(paths config.Paths, args []string) int {
 		return 1
 	}
 
-	var (
-		alias, edgeIP, corePub string
-		coreWGIPSet            bool
-		userArg                string
-		overrides              []func(*config.Env)
-	)
-	rc := parseOptionFlags(args, map[string]func(string) error{
-		"--alias":    func(v string) error { alias = v; return nil },
-		"--ip":       func(v string) error { edgeIP = v; return nil },
-		"--core-pub": func(v string) error { corePub = v; return nil },
-		"--subnet": optString("--subnet", false, config.IsValidCIDR4, func(v string) {
-			overrides = append(overrides, func(e *config.Env) { e.WGSubnet = v })
-		}),
-		"--mtu": optMTU(func(n int) {
-			overrides = append(overrides, func(e *config.Env) { e.WGMTU = n })
-		}),
-		"--core-ssh-host": optString("--core-ssh-host", false, config.IsSafeIdent, func(v string) {
-			overrides = append(overrides, func(e *config.Env) { e.CoreSSHHost = v })
-		}),
-		"--core-wg-ip": optString("--core-wg-ip", false, config.IsValidIPv4, func(v string) {
-			coreWGIPSet = true
-			overrides = append(overrides, func(e *config.Env) { e.CoreWGIP = v })
-		}),
-		"--core-user": optString("--core-user", true, config.IsSafeIdent, func(v string) {
-			overrides = append(overrides, func(e *config.Env) { e.CoreUser = v })
-		}),
-		"--signal-host": optString("--signal-host", true, config.IsSafeIdent, func(v string) {
-			overrides = append(overrides, func(e *config.Env) { e.SignalHost = v })
-		}),
-		"--signal-port": func(v string) error {
-			if v != "none" && !config.IsValidPortStr(v) {
-				return fmt.Errorf("非法 --signal-port %q", v)
-			}
-			overrides = append(overrides, func(e *config.Env) { e.SignalPort = v })
-			return nil
-		},
-		"--signal-jumps": optString("--signal-jumps", true, config.IsValidSignalJumps, func(v string) {
-			overrides = append(overrides, func(e *config.Env) { e.SignalJumps = v })
-		}),
-		"--core-lan-ip": optString("--core-lan-ip", true, config.IsValidIPv4, func(v string) {
-			overrides = append(overrides, func(e *config.Env) { e.CoreLANIP = v })
-		}),
-		"--relay-endpoint": optString("--relay-endpoint", true, config.IsValidIPv4Endpoint, func(v string) {
-			overrides = append(overrides, func(e *config.Env) { e.WGRelayEndpoint = v })
-		}),
-		"--lan-v6-prefix": optString("--lan-v6-prefix", true, config.IsValidLANV6Prefixes, func(v string) {
-			overrides = append(overrides, func(e *config.Env) { e.LANV6Prefix = v })
-		}),
-		"--lan-notify-hint": optString("--lan-notify-hint", true, nil, func(v string) {
-			overrides = append(overrides, func(e *config.Env) { e.LANNotifyHint = v })
-		}),
-		"--edge-addr-dir": optString("--edge-addr-dir", true, config.IsValidRelDir, func(v string) {
-			overrides = append(overrides, func(e *config.Env) { e.EdgeAddrDir = v })
-		}),
-		"--user": func(v string) error { userArg = v; return nil },
-	})
+	flags, rc := parseEdgeFlags(args)
 	if rc != 0 {
 		return rc
 	}
+	alias, edgeIP, corePub := flags.alias, flags.edgeIP, flags.corePub
+	coreWGIPSet, userArg, overrides := flags.coreWGIPSet, flags.userArg, flags.overrides
 
 	if config.DetectRole(paths) == "core" {
 		fmt.Fprintln(os.Stderr, "错误：检测到 core 配置，请勿在 core 节点运行 install edge")
@@ -890,7 +893,7 @@ func cmdEdge(paths config.Paths, args []string) int {
 	// 纯升级模式（未传初始化三元组）
 	if alias == "" && edgeIP == "" && corePub == "" {
 		if _, err := os.Stat(paths.WGConf()); err != nil {
-			fmt.Fprintln(os.Stderr, "错误：首次初始化 edge 需提供 --alias <名> --ip <虚拟IP> --core-pub <core公钥>")
+			fmt.Fprintln(os.Stderr, "错误：首次初始化 edge 需提供 --alias <名> --ip <虚拟IP> --core-pub <core公钥> --signal-host <中转机> --signal-port <反连端口>")
 			return 2
 		}
 		env, err := config.LoadEnv(paths.EnvFile())
@@ -939,7 +942,7 @@ func cmdEdge(paths config.Paths, args []string) int {
 
 	// 首次初始化模式
 	if alias == "" || edgeIP == "" || corePub == "" {
-		fmt.Fprintln(os.Stderr, "错误：--alias、--ip、--core-pub 必须同时提供")
+		fmt.Fprintln(os.Stderr, "错误：首次初始化 edge 需同时提供 --alias、--ip、--core-pub、--signal-host、--signal-port")
 		return 2
 	}
 	if !config.IsValidAlias(alias) {
