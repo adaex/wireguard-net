@@ -19,6 +19,6 @@
 
 ## 发布
 
-1. 推送带版本标签的 commit：`git tag v6.12.x && git push origin v6.12.x`
-2. GitHub Actions（`macos-15`）自动测试、构建、固定签名并上传 Release 资产与 `checksums.txt`
-3. 本地运行 `./scripts/update-tap.sh v6.12.x` 更新 Homebrew Tap 并推送
+1. 日常 CI 仅在 `ubuntu-latest` 运行跨平台测试、构建与 C 盲中继单测（不依赖云端 macOS runner）
+2. 发版在本地 macOS arm64 上运行 `./scripts/release.sh v6.12.x [tap_dir]`：自动执行全套 `-race` 与 C 盲中继测试、编译并固定签名 `wireguard-net` 与补丁版 `wireguard-go`、推送 tag、发布 GitHub Release（含 `checksums.txt`），传入 `tap_dir` 时同步更新 Homebrew Tap Formula
+3. 核对并提交推送 Homebrew Tap 后，各机执行 `brew upgrade wireguard-net` 与 `sudo wgn install <core|edge>` 原地重载验收
