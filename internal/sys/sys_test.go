@@ -209,9 +209,13 @@ func TestRotatingWriterExternalRenameAndAppendLogLine(t *testing.T) {
 }
 
 func TestVerifyRootOwnedExecutable(t *testing.T) {
-	// 系统自带 root:wheel 0755 二进制必须通过
-	if err := VerifyRootOwnedExecutable("/bin/sh"); err != nil {
-		t.Fatalf("expected /bin/sh to pass root check: %v", err)
+	// 解析系统 shell 实体路径（macOS 为 /bin/sh，Ubuntu 24.04 为 /usr/bin/dash），确认 root 实体二进制必须通过
+	realSh, err := filepath.EvalSymlinks("/bin/sh")
+	if err != nil {
+		t.Fatalf("resolve /bin/sh failed: %v", err)
+	}
+	if err := VerifyRootOwnedExecutable(realSh); err != nil {
+		t.Fatalf("expected %s to pass root check: %v", realSh, err)
 	}
 	// 非绝对路径必须拒绝
 	if err := VerifyRootOwnedExecutable("sh"); err == nil {

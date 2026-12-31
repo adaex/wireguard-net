@@ -37,9 +37,16 @@ git -C "$WORK_DIR/src" apply "$PATCH_FILE"
 (
     cd "$WORK_DIR/src"
     go test -v -race -run TestStdNetBindSendIPv6AfterIPv4 ./conn
-    CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
-        go build -trimpath -ldflags "-s -w" -o "$OUT_ABS" .
+    if [ "$(uname -s)" = "Darwin" ]; then
+        CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
+            go build -trimpath -ldflags "-s -w" -o "$OUT_ABS" .
+    else
+        CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+            go build -trimpath -ldflags "-s -w" -o "$OUT_ABS" .
+    fi
 )
 
-codesign --force --sign - --identifier local.wireguard-net.wireguard-go "$OUT_ABS"
-"$OUT_ABS" --version | head -n 1
+if [ "$(uname -s)" = "Darwin" ]; then
+    codesign --force --sign - --identifier local.wireguard-net.wireguard-go "$OUT_ABS"
+    "$OUT_ABS" --version | head -n 1
+fi
