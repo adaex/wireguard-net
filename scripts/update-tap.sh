@@ -10,7 +10,11 @@ if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
 fi
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-DEFAULT_TAP_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)/homebrew-tap"
+PARENT_DIR=$(cd "$SCRIPT_DIR/../.." && pwd)
+DEFAULT_TAP_DIR="${PARENT_DIR}/adaex--homebrew-tap"
+if [ ! -d "$DEFAULT_TAP_DIR" ]; then
+    DEFAULT_TAP_DIR="${PARENT_DIR}/homebrew-tap"
+fi
 TAP_DIR=${2:-${HOMEBREW_TAP_DIR:-"$DEFAULT_TAP_DIR"}}
 if [ ! -d "$TAP_DIR/.git" ] && [ ! -d "$TAP_DIR/Formula" ]; then
     echo "错误：目标 homebrew-tap 目录不存在或不是有效的 tap 仓库：${TAP_DIR}（请传入 tap_dir 或设置 HOMEBREW_TAP_DIR）" >&2
@@ -74,6 +78,7 @@ class WireguardNet < Formula
   end
 end
 EOF
+chmod 644 "$TMP_RB"
 mv -f "$TMP_RB" "$TAP_DIR/Formula/wireguard-net.rb"
 TMP_RB=""
 
